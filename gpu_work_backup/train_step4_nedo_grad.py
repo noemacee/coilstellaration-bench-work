@@ -1,0 +1,369 @@
+import os
+import time
+from pathlib import Path
+import numpy as np
+import jax
+import jax.numpy as jnp
+import optax
+import jax2onnx
+import onnx
+
+import physics_loss
+
+DATA_PATH = Path.home() / "coilstellaration-work" / "data_cache" / "fixed_shape_train.npz"
+OUT_DIR = Path.home() / "coilstellaration-work" / "checkpoints"
+OUT_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def load_data():
+    d = np.load(DATA_PATH)
+    tr = ~d["is_holdout"]
+    ho = d["is_holdout"]
+    return {k: d[k][tr] for k in d.files if k != "is_holdout"}, {k: d[k][ho] for k in d.files if k != "is_holdout"}
+
+
+def precompute_bases(n_pol, n_tor, n_modes=15, n_pts=24, n_th=8, n_ze=8, nfp=3):
+    M = (n_modes - 1) // 2
+    t = np.linspace(0.0, 2.0 * np.pi, n_pts, endpoint=False)
+    ns = np.arange(-M, M + 1)
+    B_coil = np.where(ns[:, None] < 0, np.sin((-ns[:, None]) * t[None, :]), np.cos(ns[:, None] * t[None, :])).astype(np.float32)
+    dB_coil = np.where(ns[:, None] < 0, (-ns[:, None]) * np.cos((-ns[:, None]) * t[None, :]), -ns[:, None] * np.sin(ns[:, None] * t[None, :])).astype(np.float32)
+    d2B_coil = np.where(ns[:, None] < 0, -((-ns[:, None])**2) * np.sin((-ns[:, None]) * t[None, :]), -(ns[:, None]**2) * np.cos(ns[:, None] * t[None, :])).astype(np.float32)
+
+    N_tor = (n_tor - 1) // 2
+    th = np.linspace(0.0, 2.0 * np.pi, n_th, endpoint=False)
+    ze = np.linspace(0.0, 2.0 * np.pi / nfp, n_ze, endpoint=False)
+    TH, ZE = np.meshgrid(th, ze, indexing="ij")
+    ms = np.arange(n_pol)[:, None]
+    ns_s = np.arange(-N_tor, N_tor + 1)[None, :]
+    ang = ms[None, None, :, :] * TH[:, :, None, None] - ns_s[None, None, :, :] * (nfp * ZE[:, :, None, None])
+    cos_a = np.cos(ang).astype(np.float32)
+    sin_a = np.sin(ang).astype(np.float32)
+    dcos_dth = (-ms[None, None, :, :] * sin_a).reshape(n_th * n_ze, n_pol * n_tor).astype(np.float32)
+    dcos_dze = (ns_s[None, None, :, :] * nfp * sin_a).reshape(n_th * n_ze, n_pol * n_tor).astype(np.float32)
+    dsin_dth = (ms[None, None, :, :] * cos_a).reshape(n_th * n_ze, n_pol * n_tor).astype(np.float32)
+    dsin_dze = (-ns_s[None, None, :, :] * nfp * cos_a).reshape(n_th * n_ze, n_pol * n_tor).astype(np.float32)
+    cos_a = cos_a.reshape(n_th * n_ze, n_pol * n_tor).astype(np.float32)
+    sin_a = sin_a.reshape(n_th * n_ze, n_pol * n_tor).astype(np.float32)
+    cos_ze = np.cos(ZE).reshape(n_th * n_ze).astype(np.float32)
+    sin_ze = np.sin(ZE).reshape(n_th * n_ze).astype(np.float32)
+    return B_coil, dB_coil, d2B_coil, cos_a, sin_a, dcos_dth, dcos_dze, dsin_dth, dsin_dze, cos_ze, sin_ze
+
+
+def init_model(key, in_dim, n_coils=5, n_modes=15, h_init=256, h_nedo=128):
+    def lin(k, d_in, d_out, scale=1.0):
+        return {
+            "w": jax.random.normal(k, (d_in, d_out)) * (scale / np.sqrt(d_in)),
+            "b": jnp.zeros((d_out,)),
+        }
+    keys = jax.random.split(key, 12)
+    out_dim = n_coils * n_modes * 3 + n_coils
+    # Per-coil NeDO preconditioner: input = 3*15 (modes) + 3*15 (norm grad) + 2 (curr, grad_curr) + 4 (reqs) + 4 (metrics) = 100
+    nedo_in = n_modes * 3 * 2 + 2 + 4 + 4
+    return {
+        "in": lin(keys[0], in_dim, h_init),
+        "b1_l1": lin(keys[1], h_init, h_init),
+        "b1_l2": lin(keys[2], h_init, h_init, scale=0.1),
+        "b2_l1": lin(keys[3], h_init, h_init),
+        "b2_l2": lin(keys[4], h_init, h_init, scale=0.1),
+        "out": lin(keys[5], h_init, out_dim, scale=0.02),
+        # NeDO step network (shared across coils & K steps)
+        "n_in": lin(keys[6], nedo_in, h_nedo),
+        "n_l1": lin(keys[7], h_nedo, h_nedo),
+        "n_l2": lin(keys[8], h_nedo, h_nedo, scale=0.2),
+        "n_out": lin(keys[9], h_nedo, n_modes * 3 + 1, scale=0.05),
+        "n_alpha": jnp.array(-2.5, dtype=jnp.float32),  # learnable step scale
+    }
+
+
+def make_model_fn(params, stats, bases, n_pol, n_tor, n_coils=5, n_modes=15, K=4):
+    (B_coil, dB_coil, d2B_coil, cos_a, sin_a, dcos_dth, dcos_dze, dsin_dth, dsin_dze, cos_ze, sin_ze) = [
+        jnp.asarray(x) for x in bases
+    ]
+    b_mean = jnp.asarray(stats["b_mean"])
+    b_std = jnp.asarray(stats["b_std"])
+    r_mean = jnp.asarray(stats["r_mean"])
+    r_std = jnp.asarray(stats["r_std"])
+    c_mean = jnp.asarray(stats["c_mean"])
+    c_std = jnp.asarray(stats["c_std"])
+    i_mean = jnp.asarray(stats["i_mean"])
+    i_std = jnp.asarray(stats["i_std"])
+    dt = jnp.float32(2.0 * np.pi / B_coil.shape[1])
+
+    def lin(p, x):
+        return x @ p["w"] + p["b"]
+
+    def predict_one(b_rcos, b_zsin, reqs):
+        R0 = jnp.abs(b_rcos[0, n_tor // 2]) + 1e-6
+        rc_n = (b_rcos / R0).reshape(-1)
+        zs_n = (b_zsin / R0).reshape(-1)
+        bn = (jnp.concatenate([rc_n, zs_n]) - b_mean) / b_std
+        rn = (reqs - r_mean) / r_std
+        x_in = jnp.concatenate([bn, rn])
+
+        # 1. Warm-start ResMLP (unit R0)
+        h = jax.nn.gelu(lin(params["in"], x_in))
+        h = h + lin(params["b1_l2"], jax.nn.gelu(lin(params["b1_l1"], h)))
+        h = h + lin(params["b2_l2"], jax.nn.gelu(lin(params["b2_l1"], h)))
+        out0 = lin(params["out"], h)
+        c_modes = out0[:n_coils * n_modes * 3].reshape(n_coils, 3, n_modes) * c_std + c_mean
+        curr = out0[n_coils * n_modes * 3:] * i_std + i_mean
+
+        # 2. Precompute plasma surface (unit R0)
+        R_s = cos_a @ rc_n
+        Z_s = sin_a @ zs_n
+        dR_th = dcos_dth @ rc_n
+        dR_ze = dcos_dze @ rc_n
+        dZ_th = dsin_dth @ zs_n
+        dZ_ze = dsin_dze @ zs_n
+        surf_pts = jnp.stack([R_s * cos_ze, R_s * sin_ze, Z_s], axis=-1)
+        e_th = jnp.stack([dR_th * cos_ze, dR_th * sin_ze, dZ_th], axis=-1)
+        e_ze = jnp.stack([dR_ze * cos_ze - R_s * sin_ze, dR_ze * sin_ze + R_s * cos_ze, dZ_ze], axis=-1)
+        n_vec = jnp.cross(e_th, e_ze, axis=-1)
+        surf_n = n_vec / jnp.sqrt(jnp.sum(n_vec**2, axis=-1, keepdims=True) + 1e-12)
+        # Approximate minor radius in unit R0: sqrt(mean((R_s - 1)^2 + Z_s^2))
+        mr_unit = jnp.sqrt(jnp.mean((R_s - 1.0)**2 + Z_s**2) + 1e-6)
+
+        req_cc = jnp.maximum(reqs[0], 1e-3) * mr_unit
+        req_cp = jnp.maximum(reqs[1], 1e-3) * mr_unit
+        req_cv = jnp.maximum(reqs[2], 1e-3) / mr_unit
+        req_fe = jnp.maximum(reqs[3], 1e-3)
+
+        def inner_energy(cm, ci):
+            cx = cm[:, 0, :] @ B_coil
+            cy = cm[:, 1, :] @ B_coil
+            cz = cm[:, 2, :] @ B_coil
+            dcx = cm[:, 0, :] @ dB_coil
+            dcy = cm[:, 1, :] @ dB_coil
+            dcz = cm[:, 2, :] @ dB_coil
+            d2cx = cm[:, 0, :] @ d2B_coil
+            d2cy = cm[:, 1, :] @ d2B_coil
+            d2cz = cm[:, 2, :] @ d2B_coil
+
+            c_pts = jnp.stack([cx, cy, cz], axis=-1)
+            dc_pts = jnp.stack([dcx, dcy, dcz], axis=-1)
+            d2c_pts = jnp.stack([d2cx, d2cy, d2cz], axis=-1)
+            cross12 = jnp.cross(dc_pts, d2c_pts, axis=-1)
+            spd2 = jnp.sum(dc_pts**2, axis=-1) + 1e-8
+            curv = jnp.sqrt(jnp.sum(cross12**2, axis=-1) + 1e-10) / (spd2 * jnp.sqrt(spd2))
+            l_cv = jnp.mean(jax.nn.relu(curv - req_cv * 0.95) ** 2)
+
+            pts_l, dl_l, i_l = [], [], []
+            for k in range(3):
+                a = 2.0 * jnp.pi * k / 3.0
+                ca, sa = jnp.cos(a), jnp.sin(a)
+                pts_l.append(jnp.stack([ca*cx - sa*cy, sa*cx + ca*cy, cz], -1))
+                dl_l.append(jnp.stack([ca*dcx - sa*dcy, sa*dcx + ca*dcy, dcz], -1) * dt)
+                i_l.append(ci)
+                pts_l.append(jnp.stack([ca*cx + sa*cy, sa*cx - ca*cy, -cz], -1))
+                dl_l.append(jnp.stack([ca*dcx + sa*dcy, sa*dcx - ca*dcy, -dcz], -1) * dt)
+                i_l.append(-ci)
+            all_pts = jnp.concatenate(pts_l, 0)   # (30, P, 3)
+            all_dl = jnp.concatenate(dl_l, 0).reshape(-1, 3)
+            all_I = jnp.repeat(jnp.concatenate(i_l, 0), B_coil.shape[1])
+
+            # Coil-coil distance penalty
+            diff_cc = c_pts[:, None, :, None, :] - all_pts[None, :, None, :, :]
+            d2_cc = jnp.sum(diff_cc**2, axis=-1) + 1e-10
+            self_mask = jnp.broadcast_to(jnp.eye(n_coils, 30)[:, :, None, None], d2_cc.shape)
+            d2_cc = jnp.where(self_mask > 0.5, 1e6, d2_cc)
+            d_cc = jnp.sqrt(d2_cc)
+            l_cc = jnp.mean(jax.nn.relu(req_cc * 1.05 - d_cc) ** 2)
+
+            # Coil-plasma & Biot-Savart
+            all_pts_flat = all_pts.reshape(-1, 3)
+            diff_cp = surf_pts[:, None, :] - all_pts_flat[None, :, :]  # (S, 30*P, 3)
+            d2_cp = jnp.sum(diff_cp**2, axis=-1) + 1e-8
+            d_cp = jnp.sqrt(d2_cp)
+            l_cp = jnp.mean(jax.nn.relu(req_cp * 1.05 - d_cp) ** 2)
+
+            r3 = d2_cp * d_cp
+            B = jnp.sum(jnp.cross(all_dl[None, :, :], diff_cp) * (all_I[None, :, None] / r3[:, :, None]), axis=1)
+            Bn = jnp.sum(B * surf_n, axis=-1)
+            B2 = jnp.sum(B**2, axis=-1) + 1e-8
+            fe = jnp.sqrt((Bn**2) / B2 + 1e-10)
+            l_fe = jnp.mean(fe**2) + 2.0 * jnp.mean(jax.nn.relu(fe - req_fe * 0.90) ** 2)
+
+            total_e = 10.0 * l_fe + 5.0 * l_cc + 5.0 * l_cp + 1.0 * l_cv
+            return total_e, jnp.stack([l_fe, l_cc, l_cp, l_cv])
+
+        # 3. K NeDO gradient-preconditioned steps
+        step_scale = jax.nn.sigmoid(params["n_alpha"]) * 0.1
+        for _ in range(K):
+            (_, aux_e), (gcm, gci) = jax.value_and_grad(inner_energy, argnums=(0, 1), has_aux=True)(c_modes, curr)
+            gcm = jax.lax.stop_gradient(gcm)
+            gci = jax.lax.stop_gradient(gci)
+            aux_e = jax.lax.stop_gradient(aux_e)
+
+            # RMS-normalize gradients per sample so scale is O(1)
+            gcm_norm = gcm / (jnp.sqrt(jnp.mean(gcm**2)) + 1e-6)
+            gci_norm = gci / (jnp.sqrt(jnp.mean(gci**2)) + 1e-6)
+
+            coil_feats = jnp.concatenate([
+                c_modes.reshape(n_coils, -1),
+                gcm_norm.reshape(n_coils, -1),
+                curr[:, None],
+                gci_norm[:, None],
+                jnp.broadcast_to(rn[None, :], (n_coils, 4)),
+                jnp.broadcast_to(jnp.log1p(aux_e)[None, :], (n_coils, 4)),
+            ], axis=-1)  # (C, 100)
+
+            hn = jax.nn.gelu(lin(params["n_in"], coil_feats))
+            hn = hn + 0.5 * jnp.mean(hn, axis=0, keepdims=True)  # inter-coil communication
+            hn = hn + lin(params["n_l2"], jax.nn.gelu(lin(params["n_l1"], hn)))
+            delta = lin(params["n_out"], hn)
+
+            dcm = jnp.tanh(delta[:, :n_modes * 3].reshape(n_coils, 3, n_modes)) * step_scale
+            dci = jnp.tanh(delta[:, n_modes * 3]) * (step_scale * 0.5)
+            c_modes = c_modes + dcm
+            curr = curr + dci
+
+        return c_modes[:, 0, :] * R0, c_modes[:, 1, :] * R0, c_modes[:, 2, :] * R0, curr * R0
+
+    return predict_one
+
+
+def main():
+    t0 = time.time()
+    train, holdout = load_data()
+    N, n_pol, n_tor = train["boundary_r_cos"].shape
+    n_coils, n_modes = train["coil_x_n"].shape[1], train["coil_x_n"].shape[2]
+    bases = precompute_bases(n_pol, n_tor, n_modes=n_modes, n_pts=24, n_th=8, n_ze=8, nfp=3)
+
+    R0 = np.abs(train["boundary_r_cos"][:, 0, n_tor // 2])[:, None, None] + 1e-6
+    bn = np.concatenate([train["boundary_r_cos"] / R0, train["boundary_z_sin"] / R0], axis=-1).reshape(N, -1)
+    coils = np.stack([train["coil_x_n"], train["coil_y_n"], train["coil_z_n"]], axis=2) / R0[..., None]
+    currs = train["currents"] / R0[:, 0, 0][:, None]
+
+    stats = {
+        "b_mean": bn.mean(axis=0).astype(np.float32),
+        "b_std": (bn.std(axis=0) + 1e-4).astype(np.float32),
+        "r_mean": train["reqs"].mean(axis=0).astype(np.float32),
+        "r_std": (train["reqs"].std(axis=0) + 1e-4).astype(np.float32),
+        "c_mean": coils.mean(axis=0).astype(np.float32),
+        "c_std": (coils.std(axis=0) + 1e-4).astype(np.float32),
+        "i_mean": currs.mean(axis=0).astype(np.float32),
+        "i_std": (currs.std(axis=0) + 1e-4).astype(np.float32),
+    }
+
+    params = init_model(jax.random.PRNGKey(42), bn.shape[1] + 4, n_coils, n_modes)
+    n_params = sum(x.size for x in jax.tree.leaves(params))
+    print(f"Step 4 NeDO+Grad params: {n_params:,}")
+
+    n_steps = 12000
+    schedule = optax.warmup_cosine_decay_schedule(
+        init_value=1e-5, peak_value=1e-3, warmup_steps=500, decay_steps=n_steps, end_value=1e-5
+    )
+    optimizer = optax.chain(optax.clip_by_global_norm(1.0), optax.adamw(schedule, weight_decay=1e-4))
+    opt_state = optimizer.init(params)
+
+    def loss_fn(p, batch):
+        pred_one = make_model_fn(p, stats, bases, n_pol, n_tor, n_coils, n_modes, K=4)
+        px, py, pz, pi = jax.vmap(pred_one)(batch["b_rcos"], batch["b_zsin"], batch["reqs"])
+        R0_b = jnp.abs(batch["b_rcos"][:, 0, n_tor // 2])[:, None, None] + 1e-6
+
+        p_coils = jnp.stack([px, py, pz], axis=2) / R0_b[..., None]
+        t_coils = jnp.stack([batch["cx"], batch["cy"], batch["cz"]], axis=2) / R0_b[..., None]
+        mse_c = jnp.mean((p_coils - t_coils) ** 2) * 50.0
+        mse_i = jnp.mean(((pi - batch["ci"]) / (R0_b[:, 0, 0][:, None] * 1e5)) ** 2)
+
+        phys = physics_loss.compute_physics_metrics_batch(
+            batch["b_rcos"], batch["b_zsin"], batch["mr"], px, py, pz, pi,
+            nfp=3, n_coil_pts=48, n_theta=16, n_zeta=16,
+        )
+        req_cc = jnp.maximum(batch["reqs"][:, 0], 1e-3)
+        req_cp = jnp.maximum(batch["reqs"][:, 1], 1e-3)
+        req_cv = jnp.maximum(batch["reqs"][:, 2], 1e-3)
+        req_fe = jnp.maximum(batch["reqs"][:, 3], 1e-3)
+
+        v_cc = jax.nn.relu((req_cc - phys["min_cc"]) / req_cc + 0.02)
+        v_cp = jax.nn.relu((req_cp - phys["min_cp"]) / req_cp + 0.02)
+        v_cv = jax.nn.relu((phys["max_curv"] - req_cv) / req_cv + 0.02)
+        v_fe = jax.nn.relu((phys["max_fe"] - req_fe) / req_fe + 0.02)
+
+        phys_loss = jnp.mean(
+            2.0 * (jnp.log1p(v_cc) + v_cc)
+            + 2.0 * (jnp.log1p(v_cp) + v_cp)
+            + 2.0 * (jnp.log1p(v_cv) + v_cv)
+            + 4.0 * (jnp.log1p(v_fe) + 0.5 * v_fe)
+        )
+        total = phys_loss + 0.1 * (mse_c + mse_i)
+        return total, (phys_loss, mse_c, jnp.mean(v_fe), jnp.mean(v_cc), jnp.mean(v_cp), jnp.mean(v_cv))
+
+    @jax.jit
+    def train_step(p, os_state, batch):
+        (loss, aux), grads = jax.value_and_grad(loss_fn, has_aux=True)(p, batch)
+        updates, os_state = optimizer.update(grads, os_state, p)
+        p = optax.apply_updates(p, updates)
+        return p, os_state, loss, aux
+
+    rng = np.random.default_rng(0)
+    B = 64
+    for step in range(1, n_steps + 1):
+        idx = rng.integers(0, N, size=B)
+        batch = {
+            "b_rcos": jnp.asarray(train["boundary_r_cos"][idx]),
+            "b_zsin": jnp.asarray(train["boundary_z_sin"][idx]),
+            "mr": jnp.asarray(train["minor_radius"][idx]),
+            "reqs": jnp.asarray(train["reqs"][idx]),
+            "cx": jnp.asarray(train["coil_x_n"][idx]),
+            "cy": jnp.asarray(train["coil_y_n"][idx]),
+            "cz": jnp.asarray(train["coil_z_n"][idx]),
+            "ci": jnp.asarray(train["currents"][idx]),
+        }
+        params, opt_state, loss, aux = train_step(params, opt_state, batch)
+        if step == 1 or step % 1500 == 0:
+            pl, mc, vfe, vcc, vcp, vcv = [float(a) for a in aux]
+            print(
+                f"step {step:5d} ({time.time()-t0:5.1f}s) | loss={float(loss):.4f} "
+                f"phys={pl:.4f} mse={mc:.4f} | v_fe={vfe:.3f} v_cc={vcc:.3f} v_cp={vcp:.3f} v_cv={vcv:.3f}",
+                flush=True,
+            )
+
+    params_cpu = jax.device_get(params)
+    stats_cpu = jax.device_get(stats)
+    pred_cpu = make_model_fn(params_cpu, stats_cpu, bases, n_pol, n_tor, n_coils, n_modes, K=4)
+
+    def onnx_fn(boundary_r_cos, boundary_z_sin, requirement_metrics, n_field_periods, n_coils_per_half_period):
+        return pred_cpu(boundary_r_cos, boundary_z_sin, requirement_metrics)
+
+    jax.config.update("jax_enable_x64", True)
+    model_onnx = jax2onnx.to_onnx(
+        onnx_fn,
+        inputs=[
+            jax.ShapeDtypeStruct((n_pol, n_tor), jnp.float32),
+            jax.ShapeDtypeStruct((n_pol, n_tor), jnp.float32),
+            jax.ShapeDtypeStruct((4,), jnp.float32),
+            jax.ShapeDtypeStruct((), jnp.int64),
+            jax.ShapeDtypeStruct((), jnp.int64),
+        ],
+        opset=20,
+    )
+    in_names = ["boundary_r_cos", "boundary_z_sin", "requirement_metrics", "n_field_periods", "n_coils_per_half_period"]
+    out_names = ["coil_x_n", "coil_y_n", "coil_z_n", "currents"]
+    for i, nm in enumerate(in_names):
+        old = model_onnx.graph.input[i].name
+        model_onnx.graph.input[i].name = nm
+        for node in model_onnx.graph.node:
+            for k, inp in enumerate(node.input):
+                if inp == old:
+                    node.input[k] = nm
+    for i, nm in enumerate(out_names):
+        old = model_onnx.graph.output[i].name
+        model_onnx.graph.output[i].name = nm
+        for node in model_onnx.graph.node:
+            for k, outp in enumerate(node.output):
+                if outp == old:
+                    node.output[k] = nm
+
+    meta = model_onnx.metadata_props.add()
+    meta.key = "supported_tracks"
+    meta.value = "fixed_shape"
+
+    out_path = OUT_DIR / "step4_nedo_grad_k4.onnx"
+    onnx.save(model_onnx, str(out_path))
+    print(f"Saved ONNX -> {out_path}")
+
+
+if __name__ == "__main__":
+    main()
