@@ -10,20 +10,44 @@ from train_coil_equiv_v9 import forward_v9
 from smooth_eqI_mod import smooth_offset_init
 
 def chol_solve(A, b):
-    N = A.shape[0]
-    idx = jnp.arange(N)
-    def body_chol(k, L):
-        col = A[:, k] - L @ L[k, :]
-        diag = jnp.sqrt(jnp.maximum(col[k], 1e-8))
-        return L.at[:, k].set(jnp.where(idx >= k, col / diag, 0.0))
-    L = jax.lax.fori_loop(0, N, body_chol, jnp.zeros_like(A))
-    def body_fwd(k, y):
-        return y.at[k].set((b[k] - jnp.dot(L[k, :], y)) / L[k, k])
-    y = jax.lax.fori_loop(0, N, body_fwd, jnp.zeros_like(b))
-    def body_bwd(i, x):
-        k = N - 1 - i
-        return x.at[k].set((y[k] - jnp.dot(L[:, k], x)) / L[k, k])
-    return jax.lax.fori_loop(0, N, body_bwd, jnp.zeros_like(b))
+    B = 46; K = 5
+    idx = jnp.arange(B)
+    I_B = jnp.eye(B, dtype=jnp.float32)
+    def factor_inv_46(M):
+        def body_c(k, L):
+            col = M[:, k] - L @ L[k, :]
+            diag = jnp.sqrt(jnp.maximum(col[k], 1e-8))
+            return L.at[:, k].set(jnp.where(idx >= k, col / diag, 0.0))
+        L = jax.lax.fori_loop(0, B, body_c, jnp.zeros((B, B), jnp.float32))
+        def body_f(k, Y):
+            rhs = I_B[k, :] - L[k, :] @ Y
+            return Y.at[k, :].set(rhs / L[k, k])
+        return jax.lax.fori_loop(0, B, body_f, jnp.zeros((B, B), jnp.float32))
+    blocks = [[A[i*B:(i+1)*B, j*B:(j+1)*B] for j in range(K)] for i in range(K)]
+    Linvs = [None] * K
+    L_sub = [[None] * K for _ in range(K)]
+    for j in range(K):
+        Linv_j = factor_inv_46(blocks[j][j])
+        Linvs[j] = Linv_j
+        for i in range(j + 1, K):
+            L_ij = blocks[i][j] @ Linv_j.T
+            L_sub[i][j] = L_ij
+            for l in range(j + 1, i + 1):
+                blocks[i][l] = blocks[i][l] - L_ij @ L_sub[l][j].T
+    bv = [b[i*B:(i+1)*B] for i in range(K)]
+    yv = [None] * K
+    for i in range(K):
+        rhs = bv[i]
+        for j in range(i):
+            rhs = rhs - L_sub[i][j] @ yv[j]
+        yv[i] = Linvs[i] @ rhs
+    xv = [None] * K
+    for i in range(K - 1, -1, -1):
+        rhs = yv[i]
+        for j in range(i + 1, K):
+            rhs = rhs - L_sub[j][i].T @ xv[j]
+        xv[i] = Linvs[i].T @ rhs
+    return jnp.concatenate(xv)
 def pcg_solve(A, b):
     d_inv = 1.0 / (jnp.diag(A) + 1e-6)
     x = jnp.zeros_like(b)
@@ -74,25 +98,22 @@ src_30v = src_c.replace(
     """v_cc = jnp.maximum(0.0, reqs[0] * 1.04 - min_cc) / reqs[0]
     v_cp = jnp.maximum(0.0, reqs[1] * 1.04 - min_cp) / reqs[1]
     v_cv = jnp.maximum(0.0, max_cv - reqs[2] * 0.92) / reqs[2]
-    v_fe = jnp.maximum(0.0, max_fe - reqs[3] * 0.87) / reqs[3]
+    v_fe = jnp.maximum(0.0, max_fe - reqs[3] * 0.86) / reqs[3]
     return jnp.array([v_fe, v_cc, v_cp, v_cv])"""
 )
 ns_30 = {}; exec(src_30v, ns_30); viol4_30 = ns_30["check_feasible_30"]
-src_exit = src_c.replace(
-    "return (min_cc >= reqs[0] * 1.02) & (min_cp >= reqs[1] * 1.02) & (max_cv <= reqs[2] * 0.98) & (max_fe <= reqs[3] * 0.92)",
-    "return (min_cc >= reqs[0] * 1.008) & (min_cp >= reqs[1] * 1.008) & (max_cv <= reqs[2] * 0.985) & (max_fe <= reqs[3] * 0.98)"
-)
+src_exit = src_c.replace("return (min_cc >= reqs[0] * 1.02) & (min_cp >= reqs[1] * 1.02) & (max_cv <= reqs[2] * 0.98) & (max_fe <= reqs[3] * 0.92)", "return (min_cc >= reqs[0] * 1.006) & (min_cp >= reqs[1] * 1.006) & (max_cv <= reqs[2] * 0.988) & (max_fe <= reqs[3] * 0.982)")
 ns_exit = {}; exec(src_exit, ns_exit); check_x0_exit = ns_exit["check_feasible_30"]
 
 src_16v = src_c.replace("precompute_halfperiod_surf(5, 9, 30, 30, 3)", "precompute_halfperiod_surf(5, 9, 16, 16, 3)")
 src_16v = src_16v.replace("n_pts=40", "n_pts=24").replace("5 * 40", "5 * 24").replace("30 * 40", "30 * 24").replace(", 40)", ", 24)").replace("/ 40", "/ 24").replace("n_pts=160", "n_pts=96")
-src_16v = src_16v.replace("1.02", "1.01").replace("0.98", "0.94").replace("0.92", "0.92")
+src_16v = src_16v.replace("1.02", "1.05").replace("0.98", "0.84").replace("0.92", "0.86")
 ns_16 = {}; exec(src_16v, ns_16); chk16 = ns_16["check_feasible_30"]
 
-v20_p = jax.tree_util.tree_map(lambda x: jnp.asarray(x, jnp.float32), pickle.load(open(Path.home() / "coilstellaration-work/checkpoints/coil_equiv_v23_distill_best.pkl", "rb"))["params"])
-wt = jnp.array([8., 16., 16., 16.], jnp.float32)
+v20_p = jax.tree_util.tree_map(lambda x: jnp.asarray(x, jnp.float32), pickle.load(open(Path.home() / "coilstellaration-work/checkpoints/coil_equiv_v20_best.pkl", "rb"))["params"])
+wt = jnp.array([12., 16., 16., 16.], jnp.float32)
 
-def run_lm_loop(x0, rc_n, zs_n, req, max_steps=48):
+def run_lm_loop(x0, rc_n, zs_n, req, max_steps=44):
     v4_0 = viol4_30(x0, rc_n, zs_n, req)
     bv0 = jnp.max(v4_0)
     def cond(carry):
@@ -100,14 +121,14 @@ def run_lm_loop(x0, rc_n, zs_n, req, max_steps=48):
         return (k < max_steps) & (bv > 0.0)
     def body(carry):
         x, w, l, k, bx, bv, v4 = carry
-        l_in = jnp.where((k == 10) | (k == 18), jnp.float32(0.03), l)
+        l_in = jnp.where((k == 8) | (k == 16), jnp.float32(0.03), l)
         # Choose resolution via nested cond
         def do_16(z): return s16_fn(z[0], z[1], z[2], rc_n, zs_n, req, 1)
         def do_24(z): return s24_fn(z[0], z[1], z[2], rc_n, zs_n, req, 1)
         def do_30(z): return s30_fn(z[0], z[1], z[2], rc_n, zs_n, req, 1)
         x_try, _, l_try = jax.lax.cond(
-            k < 10, do_16,
-            lambda z: jax.lax.cond(k < 18, do_24, do_30, z),
+            k < 8, do_16,
+            lambda z: jax.lax.cond(k < 16, do_24, do_30, z),
             (x, w, l_in)
         )
         # Check viol4 every 2 steps (k % 2 == 1) or last step
@@ -127,7 +148,7 @@ def run_lm_loop(x0, rc_n, zs_n, req, max_steps=48):
         def skip_check(z):
             xt, lt = z
             return xt, w, lt, bx, bv, v4
-        need_chk = jax.lax.cond(k < 10, lambda _: (k == 9) | chk16(x_try, rc_n, zs_n, req), lambda _: (k >= 18) | (k % 2 == 1) | (k == max_steps - 1), None)
+        need_chk = jax.lax.cond(k < 8, lambda _: (k == 7) | chk16(x_try, rc_n, zs_n, req), lambda _: (k % 2 == 1) | (k == max_steps - 1), None)
         nx, nw, nl, nbx, nbv, nv4 = jax.lax.cond(need_chk, do_check, skip_check, (x_try, l_try))
         return (nx, nw, nl, k + 1, nbx, nbv, nv4)
 
@@ -142,7 +163,7 @@ def solve_full(b_rcos, b_zsin, reqs, nfp, ncoils):
     x0 = jnp.concatenate([(jnp.stack([cx, cy, cz], axis=1) / R0).reshape(225), cur / (1e5 * R0)])
     # Fast Stage 0 check: chk16 -> viol4_30
     ok16 = chk16(x0, rc_n, zs_n, reqs)
-    ok0 = check_x0_exit(x0, rc_n, zs_n, reqs)
+    ok0 = jax.lax.cond(ok16, lambda _: check_x0_exit(x0, rc_n, zs_n, reqs), lambda _: jnp.bool_(False), None)
 
     def run_fallback(_):
         def get_seed(att):
@@ -156,11 +177,11 @@ def solve_full(b_rcos, b_zsin, reqs, nfp, ncoils):
 
         def att_cond(c):
             xb, bvb, att = c
-            return (att < 3) & (bvb > 0.0)
+            return (att < 3) & ((att == 0) | (bvb > 0.025))
         def att_body(c):
             xb, bvb, att = c
             xs = get_seed(att)
-            xt, bvt = run_lm_loop(xs, rc_n, zs_n, reqs, max_steps=48)
+            xt, bvt = run_lm_loop(xs, rc_n, zs_n, reqs, max_steps=44)
             better = bvt < bvb
             return (jnp.where(better, xt, xb), jnp.where(better, bvt, bvb), att + 1)
         out = jax.lax.while_loop(att_cond, att_body, (x0, jnp.float32(1e9), jnp.int32(0)))
