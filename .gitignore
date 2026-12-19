@@ -1,6 +1,23 @@
+# Large model artifacts, checkpoints, caches, and run outputs (live in ../artifacts and ../runs)
+*.onnx
+*.pkl
+*.pt
+*.pth
+*.npz
+*.npy
+checkpoints/
+data_cache/
+eval_cache/
+runs/
+artifacts/
+
+# Local / VM environments and nested simulation repos
+.venv/
+venv/
 Genesis/
 mujoco_menagerie/
 mujoco_warp/
 __pycache__/
 *.pyc
+.pytest_cache/
 .DS_Store
