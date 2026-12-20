@@ -153,13 +153,15 @@ def init_var(key, in_dim=TOK_DIM, h=512, n_blocks=4):
 
 def attn_block(h, attn_p, mask_c):
     wq, wk, wv, wo = attn_p
-    q = (h @ wq).reshape(N_MAX, 4, 128).transpose(1, 0, 2)
-    k = (h @ wk).reshape(N_MAX, 4, 128).transpose(1, 0, 2)
-    v = (h @ wv).reshape(N_MAX, 4, 128).transpose(1, 0, 2)
-    logits = jnp.matmul(q, k.transpose(0, 2, 1)) / jnp.sqrt(128.0)
+    h_dim = h.shape[-1]
+    head_dim = h_dim // 4
+    q = (h @ wq).reshape(N_MAX, 4, head_dim).transpose(1, 0, 2)
+    k = (h @ wk).reshape(N_MAX, 4, head_dim).transpose(1, 0, 2)
+    v = (h @ wv).reshape(N_MAX, 4, head_dim).transpose(1, 0, 2)
+    logits = jnp.matmul(q, k.transpose(0, 2, 1)) / jnp.sqrt(jnp.float32(head_dim))
     logits = jnp.where(mask_c[None, None, :], logits, -1e9)
     att = jax.nn.softmax(logits, axis=-1)
-    return jnp.matmul(att, v).transpose(1, 0, 2).reshape(N_MAX, 512) @ wo
+    return jnp.matmul(att, v).transpose(1, 0, 2).reshape(N_MAX, h_dim) @ wo
 
 
 def forward_var(params, b_rcos, b_zsin, reqs, nfp, ncoils):

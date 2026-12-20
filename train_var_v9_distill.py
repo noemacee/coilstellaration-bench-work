@@ -16,18 +16,31 @@ import paths
 
 paths.ensure_lib_on_path()
 
-from train_coil_equiv_var import N_MAX, S_MAX, forward_var, make_var_tokens
+from train_coil_equiv_var import N_MAX, S_MAX, forward_var, init_var, make_var_tokens
 from test_fresh_lm_var import coil_basis
 from export_fresh_lm_var_v19 import (
+    _effective_geom_reqs,
     _seg_proj_bidir_1d,
     _surf_cell_proj,
     closest_cp_cc_top2,
     eval_surf_30,
+    make_metrics_checker_b,
     make_surf_geom,
     make_viol4_b,
+    metrics_ok_x0_var,
+    metrics_to_viol4_var,
     sym_mats_b,
 )
 from gen_lm_teacher_var_v2 import augment_fatness, sample_reqs_stratified
+
+
+def _clamp_reqs_nn(reqs):
+    return jnp.array([
+        jnp.clip(reqs[0], jnp.float32(0.05), jnp.float32(2.0)),
+        jnp.clip(reqs[1], jnp.float32(0.05), jnp.float32(2.5)),
+        jnp.clip(reqs[2], jnp.float32(0.5), jnp.float32(12.0)),
+        jnp.clip(reqs[3], jnp.float32(0.002), jnp.float32(1.0)),
+    ], jnp.float32)
 
 
 def _hinge_lin_quad(x, scale=0.03, cap=4.0):
@@ -65,8 +78,7 @@ def make_var_loss_r04(n_th=24, n_ze=24, P_bs=40, P_cc=96, P_cv=192):
         R_sym, s_sign, mask_s = sym_mats_b(nfp, S_MAX)
         valid_sc = (mask_s[:, None] & mask_c[None, :])[:, :, None]
 
-        req_cc = jnp.maximum(reqs[0], 1e-3)
-        req_cp = jnp.maximum(reqs[1], 1e-3)
+        req_cc, req_cp = _effective_geom_reqs(reqs)
         req_cv = jnp.maximum(reqs[2], 1e-3)
         req_fe = jnp.maximum(reqs[3], 1e-3)
 
@@ -165,11 +177,14 @@ def make_var_loss_r04(n_th=24, n_ze=24, P_bs=40, P_cc=96, P_cv=192):
         max_cv = jnp.max(cv)
         denom_c = jnp.maximum(jnp.sum(mask_c.astype(jnp.float32)), 1.0)
         mean_spd = jnp.mean(spd, axis=-1, keepdims=True) + 1e-6
-        arc_pen = jnp.sum(jnp.mean(((spd - mean_spd) / mean_spd) ** 2, axis=-1) * mask_c.astype(jnp.float32)) / denom_c
+        spd_rat = spd / mean_spd
+        arc_pen = jnp.sum(jnp.mean((spd_rat - 1.0) ** 2, axis=-1) * mask_c.astype(jnp.float32)) / denom_c
+        cusp_pen = jnp.sum(jnp.mean(jax.nn.relu(0.18 - spd_rat) ** 2, axis=-1) * mask_c.astype(jnp.float32)) / denom_c
         loss_cv = (
             jnp.sum(_hinge_lin_quad((cv - req_cv * 0.85) / req_cv, 0.03) * mask_c[:, None].astype(jnp.float32)) / (denom_c * P_cv)
             + 2.0 * _hinge_lin_quad((max_cv - req_cv * 0.87) / req_cv, 0.03)
-            + 0.20 * arc_pen
+            + 0.25 * arc_pen
+            + 20.0 * cusp_pen
         )
 
         # Sweet-spot balanced weights: strong cc/cp for Stage 0 exits + strong fe for tight basins
@@ -260,9 +275,16 @@ def main():
     ap.add_argument("--bs-teacher", type=int, default=64)
     ap.add_argument("--bs-phys", type=int, default=64)
     ap.add_argument("--lr", type=float, default=1.5e-4)
+    ap.add_argument("--w-mse-c", type=float, default=120.0, help="O(1)-balanced coil Fourier MSE weight")
+    ap.add_argument("--w-mse-i", type=float, default=20.0, help="O(1)-balanced coil current MSE weight")
+    ap.add_argument("--w-phys", type=float, default=0.35, help="Scale on physics loss so MSE + physics are O(1) balanced")
     ap.add_argument("--eval-every", type=int, default=1000)
     ap.add_argument("--seed", type=int, default=404)
     ap.add_argument("--teacher-new", type=str, default="")
+    ap.add_argument("--pure-teacher", action="store_true", help="Use only --teacher-new (skip legacy mt/v2 teachers)")
+    ap.add_argument("--init-ckpt", type=str, default="", help="Warm-start checkpoint (defaults to overnight_r04_var.pkl)")
+    ap.add_argument("--hidden", type=int, default=512, help="Hidden dim (512 for warm-start; e.g. 320 with --scratch)")
+    ap.add_argument("--scratch", action="store_true", help="Initialize fresh model of width --hidden instead of warm-starting")
     ap.add_argument("--out", type=str, default="")
     args = ap.parse_args()
 
@@ -283,10 +305,13 @@ def main():
     nc_tr = dv["n_coils_per_half_period"][tr_mask].astype(np.int32)
     tr_groups, tr_probs = build_balanced_groups(nfp_tr, nc_tr)
 
-    # Exact v4_30 verifier for teacher filtering & held-out validation
+    # Exact DESC-aligned (40x21+40x20, P_bs=72, P_cc=224 midpoint, P_cv=336, 0.18 cusp) verifier for holdout validation
+    eval_40p = make_surf_geom(40, 21, stagger=False)
+    eval_40d = make_surf_geom(40, 20, stagger=True)
+    ev_m40, _ = make_metrics_checker_b(S_MAX, N_MAX, 40, 21, 72, 224, 336, c2f_stride=4)
     v4_eval = make_viol4_b(S_MAX, N_MAX, 30, 30, 48, 112, 320)
 
-    # Assemble 100%-v4_30-certified teacher pool (new r04 teacher + filtered legacy teachers)
+    # Assemble 100%-certified teacher pool
     t_brc, t_bzs, t_req, t_nfp, t_nc = [], [], [], [], []
     t_cx, t_cy, t_cz, t_cu = [], [], [], []
 
@@ -294,8 +319,8 @@ def main():
     if new_teacher_path.exists():
         dn = np.load(new_teacher_path)
         print(f"Loaded new teacher {new_teacher_path}: n={len(dn['reqs'])}", flush=True)
-        # Repeat new teacher 2x relative to filtered legacy teachers to balance fresh tight/fat coverage
-        for _ in range(2):
+        reps = 1 if args.pure_teacher else 2
+        for _ in range(reps):
             t_brc.append(dn["boundary_r_cos"].astype(np.float32))
             t_bzs.append(dn["boundary_z_sin"].astype(np.float32))
             t_req.append(dn["reqs"].astype(np.float32))
@@ -308,7 +333,7 @@ def main():
     else:
         print(f"[WARN] New teacher {new_teacher_path} not found; filtering legacy teachers only.", flush=True)
 
-    for leg_name in ("var_lm_teacher_mt.npz", "var_lm_teacher_v2.npz"):
+    for leg_name in (() if args.pure_teacher else ("var_lm_teacher_mt.npz", "var_lm_teacher_v2.npz")):
         lp = paths.data_cache(leg_name)
         if not lp.exists():
             continue
@@ -343,18 +368,29 @@ def main():
     te_groups, te_probs = build_balanced_groups(tb_nf, tb_nc)
     print(f"Total certified teacher pool: {len(tb_rq)} samples ({time.time()-t0:.1f}s)", flush=True)
 
-    # Strictly held-out validation set (from variable_shape_train is_holdout==True; ZERO eval leakage)
+    # Strictly held-out stratified validation set (from variable_shape_train is_holdout==True; ZERO eval leakage!)
+    # 256 loose (req_fe>=0.10) + 256 medium (0.025<=req_fe<0.10) + 256 tight (req_fe<0.025) = 768 real holdout samples
     val_rng = np.random.default_rng(777)
     ho_brc = dv["boundary_r_cos"][ho_mask].astype(np.float32)
     ho_bzs = dv["boundary_z_sin"][ho_mask].astype(np.float32)
+    ho_req = dv["reqs"][ho_mask].astype(np.float32)
     ho_nfp = dv["n_field_periods"][ho_mask].astype(np.int32)
     ho_nc = dv["n_coils_per_half_period"][ho_mask].astype(np.int32)
-    ho_groups, ho_probs = build_balanced_groups(ho_nfp, ho_nc)
-    va_idx = sample_balanced(ho_groups, ho_probs, val_rng, 512)
-    va_brc_np, va_bzs_np = augment_fatness(ho_brc[va_idx], ho_bzs[va_idx], val_rng, prob=0.25)
+    ho_fe = ho_req[:, 3]
+    ho_l = np.where(ho_fe >= 0.10)[0]
+    ho_m = np.where((ho_fe >= 0.025) & (ho_fe < 0.10))[0]
+    ho_t = np.where(ho_fe < 0.025)[0]
+    va_idx = np.concatenate([
+        val_rng.choice(ho_l, size=256, replace=len(ho_l) < 256),
+        val_rng.choice(ho_m, size=256, replace=len(ho_m) < 256),
+        val_rng.choice(ho_t, size=256, replace=len(ho_t) < 256),
+    ])
+    va_brc_np = ho_brc[va_idx]
+    va_bzs_np = ho_bzs[va_idx]
+    va_req_np = ho_req[va_idx]
     va_nfp_np = ho_nfp[va_idx]
     va_nc_np = ho_nc[va_idx]
-    va_req_np = sample_reqs_stratified(val_rng, 512, va_nfp_np, va_nc_np)
+    va_stratum = np.concatenate([np.zeros(256, np.int32), np.ones(256, np.int32), np.full(256, 2, np.int32)])
 
     va_brc = jnp.asarray(va_brc_np, jnp.float32)
     va_bzs = jnp.asarray(va_bzs_np, jnp.float32)
@@ -362,10 +398,21 @@ def main():
     va_nfp = jnp.asarray(va_nfp_np, jnp.int32)
     va_nc = jnp.asarray(va_nc_np, jnp.int32)
 
-    # Warm-start from coil_equiv_var_v9_distill_best.pkl (never overwriting baseline ckpts)
-    init_ckpt = paths.checkpoint("coil_equiv_var_v9_distill_best.pkl")
-    ckpt = pickle.load(open(init_ckpt, "rb"))
-    params = jax.tree_util.tree_map(lambda x: jnp.asarray(x, jnp.float32), ckpt["params"])
+    if args.scratch:
+        print(f"Initializing fresh variable_shape model from scratch (h={args.hidden}, 4 blocks + 2 attns)...", flush=True)
+        params = init_var(jax.random.PRNGKey(args.seed), h=args.hidden, n_blocks=4)
+    else:
+        if args.init_ckpt:
+            init_ckpt = Path(args.init_ckpt).expanduser()
+        elif (paths.CHECKPOINTS_DIR / "overnight_r04_var.pkl").exists():
+            init_ckpt = paths.CHECKPOINTS_DIR / "overnight_r04_var.pkl"
+        else:
+            init_ckpt = paths.checkpoint("coil_equiv_var_v9_distill_best.pkl")
+        print(f"Warm-starting from checkpoint: {init_ckpt}", flush=True)
+        ckpt = pickle.load(open(init_ckpt, "rb"))
+        params = jax.tree_util.tree_map(lambda x: jnp.asarray(x, jnp.float32), ckpt["params"])
+    n_p = sum(int(x.size) for x in jax.tree_util.tree_leaves(params))
+    print(f"Model parameters: {n_p:,}", flush=True)
 
     warmup = min(400, max(50, args.steps // 20))
     sched = optax.warmup_cosine_decay_schedule(
@@ -380,8 +427,13 @@ def main():
 
     var_loss_r04 = make_var_loss_r04(n_th=24, n_ze=24, P_bs=40, P_cc=96, P_cv=192)
 
+    w_mse_c = jnp.float32(args.w_mse_c)
+    w_mse_i = jnp.float32(args.w_mse_i)
+    w_phys = jnp.float32(args.w_phys)
+
     def loss_one(p, r, z, q, nf, nc_, yx, yy, yz, yu, has_t):
-        cx, cy, cz, cur, mask_c, mr_unit, R0 = forward_var(p, r, z, q, nf, nc_)
+        q_nn = _clamp_reqs_nn(q)
+        cx, cy, cz, cur, mask_c, mr_unit, R0 = forward_var(p, r, z, q_nn, nf, nc_)
         phys_l, s0_ok, fe = var_loss_r04(cx, cy, cz, cur, r, z, q, nf, nc_, mask_c, mr_unit, R0)
         mf = mask_c.astype(jnp.float32)
         denom = jnp.maximum(jnp.sum(mf), 1.0)
@@ -391,7 +443,8 @@ def main():
             + jnp.sum(jnp.mean((cz - yz) ** 2, axis=-1) * mf)
         ) / (3.0 * denom * R0 * R0)
         mse_i = jnp.sum(((cur - yu) / (1e5 * R0)) ** 2 * mf) / denom
-        tot = phys_l + has_t * (1.8 * mse_c + 0.4 * mse_i)
+        # O(1)-balanced teacher supervision + physics (fixes 2000x MSE drowning from legacy r04!)
+        tot = w_phys * phys_l + has_t * (w_mse_c * mse_c + w_mse_i * mse_i)
         return tot, s0_ok, fe
 
     @jax.jit
@@ -411,31 +464,40 @@ def main():
         def one(r, z, q, nf, nc_):
             R0 = jnp.maximum(jnp.abs(r[0, 4]), 0.1)
             rc_n, zs_n = (r / R0).reshape(45), (z / R0).reshape(45)
-            cx, cy, cz, cur, mask_c, mr_u, _ = forward_var(p, r, z, q, nf, nc_)
+            q_nn = _clamp_reqs_nn(q)
+            cx, cy, cz, cur, mask_c, mr_u, _ = forward_var(p, r, z, q_nn, nf, nc_)
             x0 = jnp.concatenate([(jnp.stack([cx, cy, cz], axis=1) / R0).reshape(N_MAX * 45), cur / (1e5 * R0)])
-            surf30 = eval_surf_30(rc_n, zs_n, nf)
+            sp = eval_40p(rc_n, zs_n, nf)
+            sd = eval_40d(rc_n, zs_n, nf)
             R_sym, s_sign, mask_s = sym_mats_b(nf, S_MAX)
             valid_sc = (mask_s[:, None] & mask_c[None, :])[:, :, None]
-            return v4_eval(x0, q[:4], mr_u, surf30, (R_sym, s_sign, mask_s, mask_c, valid_sc))
+            mc, mp, mv, mf, msr = ev_m40(x0, mr_u, sp, (R_sym, s_sign, mask_s, mask_c, valid_sc), surf_dual=sd)
+            v4 = metrics_to_viol4_var(mc, mp, mv, mf, msr, q[:4])
+            ok0 = metrics_ok_x0_var(mc, mp, mv, mf, msr, q[:4])
+            return v4, ok0
 
-        v4s = jax.vmap(one)(va_brc, va_bzs, va_req, va_nfp, va_nc)
+        v4s, ok0s = jax.vmap(one)(va_brc, va_bzs, va_req, va_nfp, va_nc)
         mx = jnp.max(v4s, axis=1)
-        s0 = jnp.mean((mx <= 0.0).astype(jnp.float32))
+        s0 = jnp.mean(ok0s.astype(jnp.float32))
+        s0_l = jnp.mean(ok0s[:256].astype(jnp.float32))
+        s0_m = jnp.mean(ok0s[256:512].astype(jnp.float32))
+        s0_t = jnp.mean(ok0s[512:].astype(jnp.float32))
         pm = jnp.mean((v4s <= 0.0).astype(jnp.float32), axis=0)
         mlog = jnp.mean(jnp.log1p(jnp.maximum(mx, 0.0)))
-        n5 = (va_nfp == 5).astype(jnp.float32)
-        n5_mlog = jnp.sum(jnp.log1p(jnp.maximum(mx, 0.0)) * n5) / jnp.maximum(jnp.sum(n5), 1.0)
-        return s0, pm, mlog, n5_mlog
+        ml_l = jnp.mean(jnp.log1p(jnp.maximum(mx[:256], 0.0)))
+        ml_m = jnp.mean(jnp.log1p(jnp.maximum(mx[256:512], 0.0)))
+        ml_t = jnp.mean(jnp.log1p(jnp.maximum(mx[512:], 0.0)))
+        return s0, (s0_l, s0_m, s0_t), pm, mlog, (ml_l, ml_m, ml_t)
 
     out_pkl = Path(args.out) if args.out else (paths.CHECKPOINTS_DIR / "overnight_r04_var.pkl")
     out_pkl.parent.mkdir(parents=True, exist_ok=True)
 
     # Evaluate baseline step 0
-    s0_0, pm_0, ml_0, n5_0 = val_fn(params)
-    best_score = float(s0_0) - 0.6 * float(ml_0) - 0.3 * float(n5_0)
+    s0_0, (s0l_0, s0m_0, s0t_0), pm_0, ml_0, (mll_0, mlm_0, mlt_0) = val_fn(params)
+    best_score = float(s0_0) - 0.8 * float(ml_0)
     print(
-        f"step     0 ({time.time()-t0:5.1f}s) | val_s0={float(s0_0):.3f} pm={np.round(np.asarray(pm_0),2)} "
-        f"mlog={float(ml_0):.4f} n5={float(n5_0):.4f} score={best_score:.4f}",
+        f"step     0 ({time.time()-t0:5.1f}s) | val_s0={float(s0_0):.3f} (L={float(s0l_0):.3f} M={float(s0m_0):.3f} T={float(s0t_0):.3f}) "
+        f"mlog={float(ml_0):.4f} (L={float(mll_0):.3f} M={float(mlm_0):.3f} T={float(mlt_0):.3f}) score={best_score:.4f}",
         flush=True,
     )
 
@@ -454,15 +516,12 @@ def main():
         p_nf = nfp_tr[ip]
         p_nc = nc_tr[ip]
         p_rq = sample_reqs_stratified(rng, bs_p, p_nf, p_nc)
-        # Half of pure-physics batch jitters around dataset reqs (physically plausible), half uses stratified L/M/T
+        # Half of pure-physics batch uses real unclipped train reqs (full benchmark support incl. req_cp<0.28),
+        # half uses stratified L/M/T
         half_p = bs_p // 2
         base_q = req_tr[ip[:half_p]].copy()
-        jit_f = np.exp(rng.uniform(-0.25, 0.25, size=(half_p, 4))).astype(np.float32)
+        jit_f = np.exp(rng.uniform(-0.18, 0.18, size=(half_p, 4))).astype(np.float32)
         base_q *= jit_f
-        base_q[:, 0] = np.clip(base_q[:, 0], 0.24, 0.95)
-        base_q[:, 1] = np.clip(base_q[:, 1], 0.32, 1.35)
-        base_q[:, 2] = np.clip(base_q[:, 2], 1.50, 6.20)
-        base_q[:, 3] = np.clip(base_q[:, 3], 0.005, 0.35)
         p_rq[:half_p] = base_q
         # Apply fatness augmentation mainly on loose/medium samples so tight targets stay physically feasible
         is_lm = p_rq[:, 3] >= 0.03
@@ -492,8 +551,8 @@ def main():
         )
 
         if s == 1 or s % args.eval_every == 0 or s == args.steps:
-            s0, pm, ml, n5 = val_fn(params)
-            score = float(s0) - 0.6 * float(ml) - 0.3 * float(n5)
+            s0, (s0l, s0m, s0t), pm, ml, (mll, mlm, mlt) = val_fn(params)
+            score = float(s0) - 0.8 * float(ml)
             saved = ""
             if score > best_score:
                 best_score = score
@@ -505,8 +564,9 @@ def main():
                             "params": jax.tree_util.tree_map(np.asarray, params),
                             "step": s,
                             "val_s0": float(s0),
+                            "val_s0_lmt": [float(s0l), float(s0m), float(s0t)],
                             "val_mlog": float(ml),
-                            "val_n5_mlog": float(n5),
+                            "val_mlog_lmt": [float(mll), float(mlm), float(mlt)],
                             "val_score": best_score,
                         },
                         f,
@@ -514,7 +574,8 @@ def main():
                 os.replace(tmp_pkl, out_pkl)
             print(
                 f"step {s:5d} ({time.time()-t0:5.1f}s) | tr={float(l):.4f} ok={float(ok):.3f} | "
-                f"val_s0={float(s0):.3f} pm={np.round(np.asarray(pm),2)} mlog={float(ml):.4f} n5={float(n5):.4f} "
+                f"val_s0={float(s0):.3f} (L={float(s0l):.3f} M={float(s0m):.3f} T={float(s0t):.3f}) "
+                f"mlog={float(ml):.4f} (L={float(mll):.3f} M={float(mlm):.3f} T={float(mlt):.3f}) "
                 f"score={score:.4f}{saved}",
                 flush=True,
             )
