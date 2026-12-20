@@ -745,7 +745,7 @@ def make_stage_components(
         spd_a = spd[:, ::arc_stride]
         mean_spd_a = jnp.mean(spd_a, axis=-1, keepdims=True) + jnp.float32(1e-6)
         spd_ratio_a = spd_a / mean_spd_a
-        arc_base = jnp.where(al_b, jnp.float32(0.35), jnp.float32(0.30))
+        arc_base = jnp.where(al_b, jnp.float32(0.55), jnp.float32(1.25))
         cusp_pen_a = jax.nn.relu(jnp.float32(0.18) - spd_ratio_a)
         r_arc = (arc_base * arc_scale) * (spd_ratio_a - jnp.float32(1.0)) - (jnp.float32(2.0) * arc_scale) * cusp_pen_a
         arc_slope = (arc_base + jnp.where(spd_ratio_a < jnp.float32(0.18), jnp.float32(2.0), jnp.float32(0.0))) * arc_scale
@@ -1112,7 +1112,7 @@ def make_stage_components(
         spd_a_t = spd_t[:, ::arc_stride]
         mean_spd_a = jnp.mean(spd_a_t, axis=-1, keepdims=True) + jnp.float32(1e-6)
         spd_rat_a = spd_a_t / mean_spd_a
-        arc_base = jnp.where(al_b, jnp.float32(0.35), jnp.float32(0.30))
+        arc_base = jnp.where(al_b, jnp.float32(0.55), jnp.float32(1.25))
         r_arc_t = (arc_base * arc_scale) * (spd_rat_a - jnp.float32(1.0)) - (jnp.float32(2.0) * arc_scale) * jax.nn.relu(jnp.float32(0.18) - spd_rat_a)
 
         spec_r = jnp.where(al_b, spec_al_m, spec_nom_m)
@@ -1252,8 +1252,8 @@ thr_wp1 = jnp.array([0.80, 1.050, 1.050, 0.940], jnp.float32)
 # Margins strictly inside feasibility on DESC-aligned (40x21+40x20, P_bs=64) + bidir cp + P_cc=224 midpoint + P_cv=288 + cusp:
 esc_margin = jnp.array([0.135, 0.050, 0.050, 0.090], jnp.float32)  # fe<=0.975, cc>=1.010, cp>=1.010, cv<=0.990
 al_target = jnp.array([0.115, 0.035, 0.035, 0.065], jnp.float32)   # fe<=0.955, cc>=1.025, cp>=1.025, cv<=0.965
-att_stop = jnp.array([0.095, 0.035, 0.035, 0.060], jnp.float32)    # fe<=0.935, cc>=1.025, cp>=1.025, cv<=0.960
-in_stop_nom = jnp.array([0.080, 0.030, 0.030, 0.050], jnp.float32) # fe<=0.920, cc>=1.030, cp>=1.030, cv<=0.950
+att_stop = jnp.array([0.095, 0.040, 0.040, 0.060], jnp.float32)    # fe<=0.935, cc>=1.020, cp>=1.020, cv<=0.960
+in_stop_nom = jnp.array([0.080, 0.035, 0.035, 0.050], jnp.float32) # fe<=0.920, cc>=1.025, cp>=1.025, cv<=0.950
 in_stop_al = jnp.array([0.115, 0.035, 0.035, 0.065], jnp.float32)
 
 
