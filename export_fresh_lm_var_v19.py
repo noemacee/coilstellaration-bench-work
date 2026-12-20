@@ -1359,17 +1359,19 @@ def _load_warm_start_params():
 v8_p = _load_warm_start_params()
 wt_nom = jnp.array([16.0, 24.0, 26.0, 16.0], jnp.float32)
 wt_al = jnp.array([16.0, 28.0, 32.0, 20.0], jnp.float32)
-w_floor = jnp.array([12.0, 22.0, 28.0, 20.0], jnp.float32)
-w_decay = jnp.array([0.85, 0.85, 0.95, 1.0], jnp.float32)
-w_cap = jnp.array([400.0, 400.0, 400.0, 400.0], jnp.float32)
-mu_max = jnp.array([0.14, 0.12, 0.12, 0.12], jnp.float32)
-thr_al = jnp.array([0.52, 1.13, 1.12, 0.88], jnp.float32)
-thr_wp1 = jnp.array([0.58, 1.11, 1.11, 0.89], jnp.float32)
-# Margins strictly inside feasibility on exact 1800-pt primal+dual 30x30 + bidir cp + P_cv=336 + cusp guard:
+w_floor = jnp.array([4.0, 6.0, 6.0, 6.0], jnp.float32)
+w_decay = jnp.array([0.80, 0.80, 0.85, 0.85], jnp.float32)
+w_cap = jnp.array([800.0, 800.0, 800.0, 800.0], jnp.float32)
+mu_max = jnp.array([0.16, 0.10, 0.10, 0.10], jnp.float32)
+# Feasibility-centered AL-LM thresholds for tail rescue attempts (att 3..4); att 0..2 keep aggressive [0.50, 1.13, 1.12, 0.88]
+thr_al = jnp.array([0.74, 1.065, 1.065, 0.925], jnp.float32)
+thr_wp1 = jnp.array([0.80, 1.050, 1.050, 0.940], jnp.float32)
+# Margins strictly inside feasibility on exact 1800-pt primal+dual 30x30 + bidir cp + P_cc=224 midpoint + P_cv=336 + cusp guard:
 esc_margin = jnp.array([0.145, 0.070, 0.080, 0.090], jnp.float32)
+al_target = jnp.array([0.115, 0.055, 0.060, 0.065], jnp.float32)  # fe<=0.955, cc>=1.025, cp>=1.030, cv<=0.965
 att_stop = jnp.array([0.095, 0.045, 0.050, 0.050], jnp.float32)
 in_stop_nom = jnp.array([0.080, 0.035, 0.040, 0.040], jnp.float32)
-in_stop_al = jnp.array([0.080, 0.025, 0.030, 0.040], jnp.float32)
+in_stop_al = jnp.array([0.115, 0.055, 0.060, 0.065], jnp.float32)
 _ns_mode = jnp.arange(-7, 8, dtype=jnp.float32)
 
 
@@ -1470,9 +1472,9 @@ def make_bucket_solver(s_b, n_b):
                     al_b = mode > jnp.int32(0)
                     use_al = jnp.where(al_b, jnp.float32(1.0), jnp.float32(0.0))
                     use_hom = jnp.where(mode == jnp.int32(2), jnp.float32(1.0), jnp.float32(0.0))
-                    max_steps = jnp.where(mode == jnp.int32(0), jnp.int32(34), jnp.where(mode == jnp.int32(1), jnp.int32(38), jnp.int32(48)))
+                    max_steps = jnp.where(mode == jnp.int32(0), jnp.int32(34), jnp.where(mode == jnp.int32(1), jnp.int32(44), jnp.int32(52)))
                     thr_b = jnp.where(mode == jnp.int32(1), thr_wp1, thr_al)
-                    w_init_wp = wt_al * jnp.where(v4_init > jnp.float32(0.0), jnp.float32(2.0), jnp.float32(1.0))
+                    w_init_wp = jnp.where(v4_init > al_target, wt_al * jnp.float32(2.0), w_floor)
                     w_init = jnp.where(mode == jnp.int32(1), w_init_wp, jnp.where(al_b, wt_al, wt_nom))
                     is_far = bv0_raw > jnp.float32(5.0)
                     s16_cap = jnp.where(is_far | (mode == jnp.int32(2)), jnp.int32(S16_OFF_STEPS - 1), jnp.int32(S16_MAX_STEPS - 1))
@@ -1628,10 +1630,17 @@ def make_bucket_solver(s_b, n_b):
 
                             v4_t = jax.lax.cond((stage == 2) & acc, _eval_s30_fast, _eval_full, None)
                             vt = jnp.max(v4_t)
-                            better = vt < bv
-                            ok_nom = vt < bv + jnp.float32(0.05)
-                            ok_al = (vt < bv * jnp.float32(1.02) + jnp.float32(0.05)) | (
-                                jnp.sum(v4_t * v4_t) < jnp.sum(v4 * v4) * jnp.float32(0.98)
+                            vr_t = jnp.max(v4_t - esc_margin)
+                            vr_b = jnp.max(bv4 - esc_margin)
+                            feas_t = vr_t <= jnp.float32(0.0)
+                            feas_b = vr_b <= jnp.float32(0.0)
+                            better = (feas_t & (~feas_b)) | (
+                                (feas_t == feas_b) & ((vr_t < vr_b) | ((vr_t == vr_b) & (vt < bv)))
+                            )
+                            ok_nom = (vr_t < vr_b + jnp.float32(0.05)) | (vt < bv + jnp.float32(0.05))
+                            ok_al = (vr_t < vr_b * jnp.float32(1.02) + jnp.float32(0.05)) | (
+                                jnp.sum(jnp.maximum(jnp.float32(0.0), v4_t - al_target) ** 2)
+                                < jnp.sum(jnp.maximum(jnp.float32(0.0), v4 - al_target) ** 2) * jnp.float32(0.98)
                             )
                             ok_step = (al_b & ok_al) | ((~al_b) & ok_nom)
                             nbx = jnp.where(better, xt, bx)
@@ -1641,17 +1650,18 @@ def make_bucket_solver(s_b, n_b):
                             nl_chk = jnp.where(ok_step, lt, jnp.minimum(l * jnp.float32(4.0), jnp.float32(20.0)))
                             nv4 = jnp.where(ok_step, v4_t, jnp.where(al_b, bv4, v4))
 
+                            vr_al = jnp.maximum(jnp.float32(0.0), nv4 - al_target)
                             nmu_al = jnp.clip(
-                                mu + jnp.float32(0.12) * jnp.minimum(nv4, jnp.float32(0.25))
-                                - jnp.where(nv4 <= 0.0, jnp.float32(0.02), jnp.float32(0.0)),
+                                mu + jnp.float32(0.15) * jnp.minimum(vr_al, jnp.float32(0.25))
+                                - jnp.where(vr_al <= 0.0, jnp.float32(0.025), jnp.float32(0.0)),
                                 jnp.float32(0.0),
                                 mu_max,
                             )
                             nmu = jnp.where(al_b, nmu_al, mu)
                             nw_nom = jnp.where(nv4 > 0.0, jnp.minimum(w * jnp.float32(1.4), jnp.float32(800.0)), w)
                             nw_al = jnp.where(
-                                nv4 > 0.0,
-                                jnp.minimum(w * jnp.float32(1.30), w_cap),
+                                vr_al > 0.0,
+                                jnp.minimum(w * jnp.float32(1.35), w_cap),
                                 jnp.maximum(w * w_decay, w_floor),
                             )
                             nw = jnp.where(al_b, nw_al, nw_nom)
@@ -1675,16 +1685,17 @@ def make_bucket_solver(s_b, n_b):
                         def skip_or_w_update(z):
                             xt, lt = z
                             v4_est = jnp.where(acc, metrics_to_viol4_var(cc_t, cp_t, cv_t, fe_t, sr_t, req), v4)
+                            vr_est = jnp.maximum(jnp.float32(0.0), v4_est - al_target)
                             nw_nom = jnp.where(need_w_only & (v4_est > 0.0), jnp.minimum(w * jnp.float32(1.4), jnp.float32(800.0)), w)
                             nw_al = jnp.where(
                                 need_w_only,
-                                jnp.where(v4_est > 0.0, jnp.minimum(w * jnp.float32(1.30), w_cap), jnp.maximum(w * w_decay, w_floor)),
+                                jnp.where(vr_est > 0.0, jnp.minimum(w * jnp.float32(1.35), w_cap), jnp.maximum(w * w_decay, w_floor)),
                                 w,
                             )
                             nw = jnp.where(al_b, nw_al, nw_nom)
                             nmu_est = jnp.clip(
-                                mu + jnp.float32(0.10) * jnp.minimum(v4_est, jnp.float32(0.25))
-                                - jnp.where(v4_est <= 0.0, jnp.float32(0.02), jnp.float32(0.0)),
+                                mu + jnp.float32(0.12) * jnp.minimum(vr_est, jnp.float32(0.25))
+                                - jnp.where(vr_est <= 0.0, jnp.float32(0.025), jnp.float32(0.0)),
                                 jnp.float32(0.0),
                                 mu_max,
                             )
@@ -1710,10 +1721,6 @@ def make_bucket_solver(s_b, n_b):
                     xs_full = smooth_offset_init_var(b_rcos, b_zsin, req_init, mr_u, nfp, ncoils, dm)
                     return jnp.concatenate([xs_full[:N_MAX * 45].reshape(N_MAX, 3, 15)[:n_b].reshape(N_CM), xs_full[N_MAX * 45:][:n_b]]).astype(jnp.float32)
 
-                def mk_cf(dm):
-                    xs_full = smooth_conformal_init_var(b_rcos, b_zsin, req, mr_u, nfp, ncoils, dm)
-                    return jnp.concatenate([xs_full[:N_MAX * 45].reshape(N_MAX, 3, 15)[:n_b].reshape(N_CM), xs_full[N_MAX * 45:][:n_b]]).astype(jnp.float32)
-
                 def att_cond(c):
                     return (c[2] < 5) & ((c[2] == 0) | ((c[2] < 3) & (c[4] > jnp.float32(0.0))) | ((c[2] >= 3) & (c[3] > jnp.float32(0.0))))
 
@@ -1728,7 +1735,7 @@ def make_bucket_solver(s_b, n_b):
                             lambda ____: jax.lax.cond(
                                 att == 2,
                                 lambda _____: mk_sh(1.25),
-                                lambda _____: jax.lax.cond(att == 3, lambda ______: xb, lambda ______: mk_cf(1.28), None),
+                                lambda _____: jax.lax.cond(att == 3, lambda ______: xb, lambda ______: mk_so(1.25), None),
                                 None,
                             ),
                             None,
