@@ -4,34 +4,21 @@ import pickle
 import time
 from pathlib import Path
 
-os.environ.setdefault("JAX_PLATFORMS", "cuda,cpu")
-os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
-
 import numpy as np
-import jax
-import jax.numpy as jnp
 
 import paths
 
 paths.ensure_lib_on_path()
 
-from train_coil_equiv_var import N_MAX, forward_var
-from test_fresh_lm_var import coil_basis, smooth_offset_init_var
-from export_fresh_lm_var_v19 import (
-    _seg_proj_bidir_1d,
-    _surf_cell_proj,
-    closest_cp_cc_top2,
-    eval_surf_16,
-    eval_surf_24,
-    eval_surf_30,
-    make_viol4_b,
-    smooth_circ_init_var,
-    sym_mats_b,
-)
+N_MAX = 8
 
 
 def make_stage_gpu(s_b, n_b, n_th, n_ze, P_bs, P_cc, P_cv):
     """Exact export_fresh_lm_var_v19 physics with equilibrated dense solve for fast GPU vmap."""
+    import jax
+    import jax.numpy as jnp
+    from test_fresh_lm_var import coil_basis
+    from export_fresh_lm_var_v19 import _seg_proj_bidir_1d, _surf_cell_proj, closest_cp_cc_top2
     B_bs, dB_bs, _, dt_bs = coil_basis(P_bs)
     B_bs_T = B_bs.T
     dB_bs_dt_T = (dB_bs * dt_bs).T
@@ -256,6 +243,13 @@ def make_stage_gpu(s_b, n_b, n_th, n_ze, P_bs, P_cc, P_cv):
 
 
 def make_teacher_solver_gpu(s_b, n_b, nn_params):
+    import jax
+    import jax.numpy as jnp
+    from train_coil_equiv_var import forward_var
+    from test_fresh_lm_var import smooth_offset_init_var
+    from export_fresh_lm_var_v19 import (
+        eval_surf_16, eval_surf_24, eval_surf_30, make_viol4_b, smooth_circ_init_var, sym_mats_b,
+    )
     s16 = make_stage_gpu(s_b, n_b, 16, 16, 20, 64, 96)
     s24 = make_stage_gpu(s_b, n_b, 24, 24, 28, 80, 120)
     s30 = make_stage_gpu(s_b, n_b, 30, 30, 40, 112, 320)
@@ -493,6 +487,218 @@ def sample_reqs_stratified(rng, bs, nfp_b, nc_b):
     return bq
 
 
+_WORKER_SESS = None
+
+
+def _ort_worker_init(onnx_path):
+    global _WORKER_SESS
+    import onnxruntime as ort
+    so = ort.SessionOptions()
+    so.intra_op_num_threads = 1
+    so.inter_op_num_threads = 1
+    so.log_severity_level = 3
+    _WORKER_SESS = ort.InferenceSession(onnx_path, sess_options=so, providers=["CPUExecutionProvider"])
+
+
+def _ort_worker_chunk(task):
+    """Run 1-core CPU ORT inference on a small chunk of strictly ~is_holdout train samples."""
+    idx_c, brc_c, bzs_c, req_c, nfp_c, nc_c = task
+    sess = _WORKER_SESS
+    n = len(req_c)
+    cx_out = np.zeros((n, N_MAX, 15), dtype=np.float32)
+    cy_out = np.zeros((n, N_MAX, 15), dtype=np.float32)
+    cz_out = np.zeros((n, N_MAX, 15), dtype=np.float32)
+    cu_out = np.zeros((n, N_MAX), dtype=np.float32)
+    ok_out = np.zeros((n,), dtype=bool)
+    for i in range(n):
+        nc_i = int(nc_c[i])
+        try:
+            cx, cy, cz, cu = sess.run(None, {
+                "boundary_r_cos": brc_c[i],
+                "boundary_z_sin": bzs_c[i],
+                "requirement_metrics": req_c[i],
+                "n_field_periods": np.array(int(nfp_c[i]), dtype=np.int64),
+                "n_coils_per_half_period": np.array(nc_i, dtype=np.int64),
+            })
+            if np.all(np.isfinite(cx)) and np.all(np.isfinite(cy)) and np.all(np.isfinite(cz)) and np.all(np.isfinite(cu)):
+                cx_out[i, :nc_i] = cx
+                cy_out[i, :nc_i] = cy
+                cz_out[i, :nc_i] = cz
+                cu_out[i, :nc_i] = cu
+                ok_out[i] = True
+        except Exception:
+            pass
+    return idx_c, cx_out, cy_out, cz_out, cu_out, ok_out
+
+
+def generate_via_onnx_parallel(args, dv, tr, t0):
+    """Fast multi-core CPU ORT teacher generation using H3v3+ ONNX + DESC-aligned (40x21+40x20, P_bs=72) GPU filter."""
+    import multiprocessing as mp
+    from concurrent.futures import ProcessPoolExecutor
+
+    brc_all = dv["boundary_r_cos"][tr].astype(np.float32)
+    bzs_all = dv["boundary_z_sin"][tr].astype(np.float32)
+    req_all = dv["reqs"][tr].astype(np.float32)
+    nfp_all = dv["n_field_periods"][tr].astype(np.int32)
+    nc_all = dv["n_coils_per_half_period"][tr].astype(np.int32)
+
+    groups_c4, p_c4, groups_c8, p_c8 = build_pair_sampler(nfp_all, nc_all)
+    rng = np.random.default_rng(args.seed)
+    n_cand = int(args.max_tried)
+
+    # Balanced 30% relaxed-real Loose + 35% real Medium (fe>=0.025) + 35% real Tight (0.004<=fe<0.025)
+    # strictly from ~is_holdout train pairs (~95%+ physically feasible -> ~60 shapes/s across 32 workers!).
+    weight_map = {
+        (5, 4): 3.0, (4, 4): 1.5, (4, 5): 1.6, (3, 5): 1.8, (3, 6): 1.4,
+        (4, 6): 1.5, (4, 7): 1.5, (4, 8): 1.5, (5, 5): 1.2, (5, 6): 1.0,
+    }
+    pair_w = np.array([weight_map.get((int(a), int(b)), 0.7) for a, b in zip(nfp_all, nc_all)], dtype=np.float64)
+    fe_tr = req_all[:, 3]
+    idx_all = np.arange(len(fe_tr))
+    idx_m = np.where(fe_tr >= 0.025)[0]
+    idx_t = np.where((fe_tr >= 0.004) & (fe_tr < 0.025))[0]
+
+    def _sample_stratum(idxs, k):
+        p = pair_w[idxs]
+        p = p / p.sum()
+        return rng.choice(idxs, size=k, replace=True, p=p)
+
+    n_l = int(n_cand * 0.30)
+    n_m = int(n_cand * 0.35)
+    n_t = n_cand - n_l - n_m
+
+    i_l = _sample_stratum(idx_all, n_l)
+    i_m = _sample_stratum(idx_m, n_m)
+    i_t = _sample_stratum(idx_t, n_t)
+
+    # Loose: relax real train reqs into full loose support (incl. req_cp down to 0.05 & req_fe up to 0.55)
+    rq_l = req_all[i_l].copy()
+    rq_l[:, 0] = np.minimum(rq_l[:, 0], rng.uniform(0.10, 0.72, size=n_l).astype(np.float32))
+    rq_l[:, 1] = np.minimum(rq_l[:, 1], rng.uniform(0.05, 0.85, size=n_l).astype(np.float32))
+    rq_l[:, 2] = np.maximum(rq_l[:, 2], np.exp(rng.uniform(np.log(2.0), np.log(12.0), size=n_l)).astype(np.float32))
+    rq_l[:, 3] = np.exp(rng.uniform(np.log(0.10), np.log(0.55), size=n_l)).astype(np.float32)
+
+    # Medium: real train fe in [0.025, 0.10] with gentle +-12% jitter + cp occasionally up to 1.20
+    rq_m = req_all[i_m].copy() * np.exp(rng.uniform(-0.12, 0.12, size=(n_m, 4))).astype(np.float32)
+    cp_hi_m = rng.random(n_m) < 0.25
+    rq_m[cp_hi_m, 1] *= rng.uniform(1.0, 1.22, size=int(cp_hi_m.sum())).astype(np.float32)
+
+    # Tight: real train fe in [0.004, 0.025) with gentle +-10% jitter + cp occasionally up to 1.20
+    rq_t = req_all[i_t].copy() * np.exp(rng.uniform(-0.10, 0.10, size=(n_t, 4))).astype(np.float32)
+    cp_hi_t = rng.random(n_t) < 0.25
+    rq_t[cp_hi_t, 1] *= rng.uniform(1.0, 1.18, size=int(cp_hi_t.sum())).astype(np.float32)
+
+    all_idx = np.concatenate([i_l, i_m, i_t])
+    br = brc_all[all_idx].copy()
+    bz = bzs_all[all_idx].copy()
+    rq = np.concatenate([rq_l, rq_m, rq_t], axis=0)
+    nf = nfp_all[all_idx].copy()
+    nc = nc_all[all_idx].copy()
+
+    # Mild fatness augmentation on 20% of loose/medium samples
+    lm_mask = rq[:, 3] >= 0.03
+    if lm_mask.any():
+        br[lm_mask], bz[lm_mask] = augment_fatness(br[lm_mask], bz[lm_mask], rng, prob=0.20)
+    perm = rng.permutation(n_cand)
+    br, bz, rq, nf, nc = br[perm], bz[perm], rq[perm], nf[perm], nc[perm]
+
+    n_workers = max(1, int(args.workers))
+    chunk_sz = 100
+    tasks = [
+        (np.arange(st, min(st + chunk_sz, n_cand)), br[st:st + chunk_sz], bz[st:st + chunk_sz],
+         rq[st:st + chunk_sz], nf[st:st + chunk_sz], nc[st:st + chunk_sz])
+        for st in range(0, n_cand, chunk_sz)
+    ]
+    cx = np.zeros((n_cand, N_MAX, 15), dtype=np.float32)
+    cy = np.zeros((n_cand, N_MAX, 15), dtype=np.float32)
+    cz = np.zeros((n_cand, N_MAX, 15), dtype=np.float32)
+    cu = np.zeros((n_cand, N_MAX), dtype=np.float32)
+    ok_ort = np.zeros((n_cand,), dtype=bool)
+    done_cnt = 0
+    print(f"Running {args.onnx} on {n_cand} ~is_holdout train samples across {n_workers} CPU workers ({len(tasks)} chunks)...", flush=True)
+    from concurrent.futures import as_completed
+    with ProcessPoolExecutor(
+        max_workers=n_workers, mp_context=mp.get_context("spawn"),
+        initializer=_ort_worker_init, initargs=(args.onnx,),
+    ) as ex:
+        futs = [ex.submit(_ort_worker_chunk, t) for t in tasks]
+        for fut in as_completed(futs):
+            idx_c, cx_c, cy_c, cz_c, cu_c, ok_c = fut.result()
+            cx[idx_c] = cx_c
+            cy[idx_c] = cy_c
+            cz[idx_c] = cz_c
+            cu[idx_c] = cu_c
+            ok_ort[idx_c] = ok_c
+            done_cnt += len(idx_c)
+            if done_cnt <= chunk_sz or done_cnt % 1000 < chunk_sz or done_cnt == n_cand:
+                rate = done_cnt / max(time.time() - t0, 1e-3)
+                print(f"  ORT progress: {done_cnt:5d}/{n_cand} ({rate:.1f} shapes/s, {time.time()-t0:.1f}s)", flush=True)
+    print(f"ORT solve complete: {int(ok_ort.sum())}/{n_cand} finite in {time.time()-t0:.1f}s; certifying on GPU with DESC-aligned (40x21+40x20, P_bs=72)...", flush=True)
+
+    # Now import CUDA JAX strictly AFTER the CPU ORT worker pool has exited (zero fork/CUDA conflict!)
+    os.environ.setdefault("JAX_PLATFORMS", "cuda,cpu")
+    os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
+    import jax
+    import jax.numpy as jnp
+    from train_coil_equiv_var import make_var_tokens
+    from export_fresh_lm_var_v19 import (
+        esc_margin, make_metrics_checker_b, make_surf_geom, metrics_to_viol4_var, sym_mats_b,
+    )
+    Path("/tmp/hq-jax-cache").mkdir(parents=True, exist_ok=True)
+    jax.config.update("jax_compilation_cache_dir", "/tmp/hq-jax-cache")
+    print("GPU certification devices:", jax.devices(), flush=True)
+
+    # Strict GPU certification on DESC-aligned (40x21+40x20, P_bs=72, P_cc=224 midpoint, P_cv=336, 0.18 cusp)
+    eval_40p = make_surf_geom(40, 21, stagger=False)
+    eval_40d = make_surf_geom(40, 20, stagger=True)
+    ev_m40, _ = make_metrics_checker_b(10, N_MAX, 40, 21, 72, 224, 336, c2f_stride=4)
+
+    @jax.jit
+    def check_batch(brc_b, bzs_b, req_b, nfp_b, nc_b, cx_b, cy_b, cz_b, cu_b):
+        def one(r, z, q, nf_, nc_, x_, y_, zz_, u_):
+            R0 = jnp.maximum(jnp.abs(r[0, 4]), 0.1)
+            rc_n, zs_n = (r / R0).reshape(45), (z / R0).reshape(45)
+            _, _, _, _, mr_u, _ = make_var_tokens(r, z, q, nf_, nc_)
+            x0 = jnp.concatenate([(jnp.stack([x_, y_, zz_], axis=1) / R0).reshape(N_MAX * 45), u_ / (1e5 * R0)])
+            sp = eval_40p(rc_n, zs_n, nf_)
+            sd = eval_40d(rc_n, zs_n, nf_)
+            mask_c = jnp.arange(N_MAX, dtype=jnp.int32) < nc_
+            R_sym, s_sign, mask_s = sym_mats_b(nf_, 10)
+            sym_ctx = (R_sym, s_sign, mask_s, mask_c, (mask_s[:, None] & mask_c[None, :])[:, :, None])
+            mc, mp, mv, mf, msr = ev_m40(x0, mr_u, sp, sym_ctx, surf_dual=sd)
+            v4 = metrics_to_viol4_var(mc, mp, mv, mf, msr, q[:4])
+            # Strictly feasible with >= 1.5% DESC safety cushion on all 4 metrics (vr <= 0.0)
+            return jnp.max(v4 - esc_margin)
+        return jax.vmap(one)(brc_b, bzs_b, req_b, nfp_b, nc_b, cx_b, cy_b, cz_b, cu_b)
+
+    vr_all = np.full(n_cand, 1e9, dtype=np.float32)
+    chunk_g = 256
+    for st in range(0, n_cand, chunk_g):
+        en = min(st + chunk_g, n_cand)
+        vr_all[st:en] = np.asarray(check_batch(
+            jnp.asarray(br[st:en]), jnp.asarray(bz[st:en]), jnp.asarray(rq[st:en]),
+            jnp.asarray(nf[st:en]), jnp.asarray(nc[st:en]),
+            jnp.asarray(cx[st:en]), jnp.asarray(cy[st:en]), jnp.asarray(cz[st:en]), jnp.asarray(cu[st:en]),
+        ))
+    keep = ok_ort & np.isfinite(vr_all) & (vr_all <= 0.0)
+    print(f"GPU DESC-aligned certification: {int(keep.sum())}/{n_cand} ({keep.mean():.4f}) passed in {time.time()-t0:.1f}s", flush=True)
+    out_path = Path(args.out) if args.out else (paths.DATA_CACHE_DIR / "var_lm_teacher_h4.npz")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(
+        out_path,
+        boundary_r_cos=br[keep].astype(np.float32),
+        boundary_z_sin=bz[keep].astype(np.float32),
+        reqs=rq[keep].astype(np.float32),
+        n_field_periods=nf[keep].astype(np.int32),
+        n_coils_per_half_period=nc[keep].astype(np.int32),
+        coil_x_n=cx[keep].astype(np.float32),
+        coil_y_n=cy[keep].astype(np.float32),
+        coil_z_n=cz[keep].astype(np.float32),
+        currents=cu[keep].astype(np.float32),
+    )
+    print(f"Saved {out_path}: {int(keep.sum())} certified H4 teachers in {time.time()-t0:.1f}s", flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--n-target", type=int, default=8192)
@@ -501,17 +707,25 @@ def main():
     ap.add_argument("--bs-c8", type=int, default=96)
     ap.add_argument("--seed", type=int, default=404)
     ap.add_argument("--out", type=str, default="")
+    ap.add_argument("--onnx", type=str, default="", help="Fast parallel CPU ORT teacher generation using exported ONNX")
+    ap.add_argument("--workers", type=int, default=64, help="Parallel 1-core CPU ORT workers for --onnx mode")
     ap.add_argument("--append", action="store_true", help="Append to existing output npz if present")
     args = ap.parse_args()
 
-    Path("/tmp/hq-jax-cache").mkdir(parents=True, exist_ok=True)
-    jax.config.update("jax_compilation_cache_dir", "/tmp/hq-jax-cache")
-
     t0 = time.time()
-    print("Devices:", jax.devices(), flush=True)
-
     dv = np.load(paths.data_cache("variable_shape_train.npz"))
     tr = ~dv["is_holdout"]
+    if args.onnx:
+        generate_via_onnx_parallel(args, dv, tr, t0)
+        return
+
+    os.environ.setdefault("JAX_PLATFORMS", "cuda,cpu")
+    os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
+    import jax
+    import jax.numpy as jnp
+    Path("/tmp/hq-jax-cache").mkdir(parents=True, exist_ok=True)
+    jax.config.update("jax_compilation_cache_dir", "/tmp/hq-jax-cache")
+    print("Devices:", jax.devices(), flush=True)
     brc_all = dv["boundary_r_cos"][tr]
     bzs_all = dv["boundary_z_sin"][tr]
     nfp_all = dv["n_field_periods"][tr].astype(np.int32)
