@@ -7,6 +7,9 @@ import onnx
 from onnx import helper, numpy_helper, TensorProto
 from jax2onnx import to_onnx
 
+import paths
+paths.ensure_lib_on_path()
+
 from train_coil_equiv_var import N_MAX, forward_var
 from test_fresh_lm_var import coil_basis, smooth_offset_init_var
 
@@ -535,7 +538,24 @@ def make_stage_v2(s_b, n_b, n_th, n_ze, P_bs, P_cc, P_cv, use_pcg=False):
     return step_fn
 
 
-v8_p = jax.tree_util.tree_map(lambda x: jnp.asarray(x, jnp.float32), pickle.load(open(Path.home() / "coilstellaration-work/checkpoints/coil_equiv_var_v9_distill_best.pkl", "rb"))["params"])
+def _load_warm_start_params():
+    env_ckpt = os.environ.get("VAR_WARM_CKPT", "").strip()
+    candidates = []
+    if env_ckpt:
+        candidates.append(Path(env_ckpt).expanduser())
+    candidates.extend([
+        paths.CHECKPOINTS_DIR / "overnight_r04_var.pkl",
+        paths.checkpoint("coil_equiv_var_v9_distill_best.pkl"),
+    ])
+    for ckpt_path in candidates:
+        if ckpt_path.exists():
+            print(f"Loading variable_shape warm-start checkpoint: {ckpt_path}", flush=True)
+            with open(ckpt_path, "rb") as f:
+                return jax.tree_util.tree_map(lambda x: jnp.asarray(x, jnp.float32), pickle.load(f)["params"])
+    raise FileNotFoundError(f"No warm-start checkpoint found in {candidates}")
+
+
+v8_p = _load_warm_start_params()
 wt = jnp.array([16., 24., 26., 16.], jnp.float32)
 
 
