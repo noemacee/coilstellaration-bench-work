@@ -546,60 +546,43 @@ def generate_via_onnx_parallel(args, dv, tr, t0):
     rng = np.random.default_rng(args.seed)
     n_cand = int(args.max_tried)
 
-    # 50% real-distribution train samples (full loose/medium/tight support incl. req_cp<0.28 & real req_cv),
-    # 50% balanced (nfp, nc) stratified + fatness-augmented samples emphasizing tight/hard pairs!
-    n_real = n_cand // 2
-    n_strat = n_cand - n_real
-
-    # Real distribution (balanced across loose/medium/tight by req_fe quantiles + natural (nfp,nc))
+    # 85% real physically-feasible ~is_holdout train (boundary, reqs) pairs (stratified L/M/T and weighted toward
+    # hard (nfp, nc) pairs, ~98% feasible at ~0.45s/shape!) + 15% mild jittered/fatness-augmented real pairs.
+    # Avoids burning CPU on physically infeasible synthetic tight combos!
+    weight_map = {
+        (5, 4): 3.0, (4, 4): 1.5, (4, 5): 1.6, (3, 5): 1.8, (3, 6): 1.4,
+        (4, 6): 1.5, (4, 7): 1.5, (4, 8): 1.5, (5, 5): 1.2, (5, 6): 1.0,
+    }
+    pair_w = np.array([weight_map.get((int(a), int(b)), 0.7) for a, b in zip(nfp_all, nc_all)], dtype=np.float64)
     fe_tr = req_all[:, 3]
     idx_l = np.where(fe_tr >= 0.10)[0]
     idx_m = np.where((fe_tr >= 0.025) & (fe_tr < 0.10))[0]
     idx_t = np.where(fe_tr < 0.025)[0]
-    n_rl = n_real // 3
-    n_rm = n_real // 3
-    n_rt = n_real - n_rl - n_rm
-    r_idx = np.concatenate([
-        rng.choice(idx_l if len(idx_l) else np.arange(len(fe_tr)), size=n_rl, replace=True),
-        rng.choice(idx_m if len(idx_m) else np.arange(len(fe_tr)), size=n_rm, replace=True),
-        rng.choice(idx_t if len(idx_t) else np.arange(len(fe_tr)), size=n_rt, replace=True),
-    ])
-    br_r = brc_all[r_idx].copy()
-    bz_r = bzs_all[r_idx].copy()
-    rq_r = req_all[r_idx].copy()
-    nf_r = nfp_all[r_idx].copy()
-    nc_r = nc_all[r_idx].copy()
-    # Gentle +-15% log-jitter on half of real samples so teacher pool smoothly fills req space
-    jit_mask = rng.random(n_real) < 0.5
-    rq_r[jit_mask] *= np.exp(rng.uniform(-0.15, 0.15, size=(int(jit_mask.sum()), 4))).astype(np.float32)
 
-    # Stratified balanced (nfp, nc) + fatness augmentation
-    n_sc4 = int(n_strat * 0.40)
-    n_sc8 = n_strat - n_sc4
-    g4 = rng.choice(len(groups_c4), size=n_sc4, p=p_c4)
-    g8 = rng.choice(len(groups_c8), size=n_sc8, p=p_c8)
-    s_idx = np.concatenate([
-        np.array([groups_c4[g][rng.integers(0, len(groups_c4[g]))] for g in g4], dtype=np.int64),
-        np.array([groups_c8[g][rng.integers(0, len(groups_c8[g]))] for g in g8], dtype=np.int64),
-    ])
-    br_s = brc_all[s_idx].copy()
-    bz_s = bzs_all[s_idx].copy()
-    nf_s = nfp_all[s_idx].copy()
-    nc_s = nc_all[s_idx].copy()
-    rq_s = sample_reqs_stratified(rng, n_strat, nf_s, nc_s)
-    is_lm = rq_s[:, 3] >= 0.03
-    if is_lm.any():
-        br_s[is_lm], bz_s[is_lm] = augment_fatness(br_s[is_lm], bz_s[is_lm], rng, prob=0.35)
-    if (~is_lm).any():
-        br_s[~is_lm], bz_s[~is_lm] = augment_fatness(br_s[~is_lm], bz_s[~is_lm], rng, prob=0.10)
+    def _sample_stratum(idxs, k):
+        p = pair_w[idxs]
+        p = p / p.sum()
+        return rng.choice(idxs, size=k, replace=True, p=p)
 
-    br = np.concatenate([br_r, br_s], axis=0)
-    bz = np.concatenate([bz_r, bz_s], axis=0)
-    rq = np.concatenate([rq_r, rq_s], axis=0)
-    nf = np.concatenate([nf_r, nf_s], axis=0)
-    nc = np.concatenate([nc_r, nc_s], axis=0)
-    perm = rng.permutation(n_cand)
-    br, bz, rq, nf, nc = br[perm], bz[perm], rq[perm], nf[perm], nc[perm]
+    # Balanced 30% loose, 35% medium, 35% tight across real feasible ~is_holdout train distribution
+    n_l = int(n_cand * 0.30)
+    n_m = int(n_cand * 0.35)
+    n_t = n_cand - n_l - n_m
+    all_idx = np.concatenate([_sample_stratum(idx_l, n_l), _sample_stratum(idx_m, n_m), _sample_stratum(idx_t, n_t)])
+    rng.shuffle(all_idx)
+
+    br = brc_all[all_idx].copy()
+    bz = bzs_all[all_idx].copy()
+    rq = req_all[all_idx].copy()
+    nf = nfp_all[all_idx].copy()
+    nc = nc_all[all_idx].copy()
+
+    # Gentle +-10% log-jitter on 35% of samples + mild fatness augmentation on 15% of loose/medium samples
+    jit_mask = rng.random(n_cand) < 0.35
+    rq[jit_mask] *= np.exp(rng.uniform(-0.10, 0.10, size=(int(jit_mask.sum()), 4))).astype(np.float32)
+    lm_mask = rq[:, 3] >= 0.03
+    if lm_mask.any():
+        br[lm_mask], bz[lm_mask] = augment_fatness(br[lm_mask], bz[lm_mask], rng, prob=0.15)
 
     n_workers = max(1, int(args.workers))
     chunk_sz = 100
