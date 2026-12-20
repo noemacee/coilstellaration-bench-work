@@ -42,37 +42,33 @@ R22 = R_sym[:, 2, 2]
 R_MAT5 = jnp.stack([R00, R10, R01, R11, R22], axis=0)  # (5, 6)
 R_MAT6 = jnp.stack([jnp.ones(6, jnp.float32), R00, R10, R01, R11, R22], axis=0)  # (6, 6)
 eye5 = jnp.eye(5, dtype=jnp.float32)
-SAME_C0 = jnp.arange(5)[:, None, None, None] == jnp.arange(5)[None, None, :, None]
 SELF_COIL_30 = jnp.arange(5)[:, None, None] == jnp.arange(30)[None, None, :]
 
 _ns = jnp.arange(-7, 8, dtype=jnp.float32)
-spec_r = jnp.broadcast_to((0.002 * _ns ** 2)[None, None, :], (5, 3, 15)).reshape(-1)
+_m_wt = jnp.array([0.4, 0.2, 0.1, 0.05, 0.02, 0.01, 0.0, 0.0, 0.0, 0.01, 0.02, 0.05, 0.1, 0.2, 0.4], jnp.float32)
 diag_reg = jnp.concatenate([
-    jnp.broadcast_to((1.0 + 0.05 * _ns ** 2)[None, None, :], (5, 3, 15)).reshape(-1),
+    jnp.broadcast_to((jnp.float32(1.0) + jnp.float32(0.05) * _ns ** 2)[None, None, :], (5, 3, 15)).reshape(-1),
     jnp.ones(5, dtype=jnp.float32),
 ])
 
 # ---- Active-row compression & Shamanskii-Geodesic LM parameters ----
 K_FE = int(os.environ.get("PROXIMA_K_FE", "160"))
-K_CC = 64
-K_CP = 64
-K_CV = 32
-P_ARC = int(os.environ.get("PROXIMA_P_ARC", "48"))
+K_FE_MID = int(os.environ.get("PROXIMA_K_FE_MID", "64"))
+K_FE_ZERO = int(os.environ.get("PROXIMA_K_FE_ZERO", "24"))
+K_CC1 = int(os.environ.get("PROXIMA_K_CC1", "64"))
+K_CC2 = int(os.environ.get("PROXIMA_K_CC2", "48"))
+K_CP = int(os.environ.get("PROXIMA_K_CP", "64"))
+K_CV = int(os.environ.get("PROXIMA_K_CV", "32"))
+P_ARC = 48  # Cleanly divides stage P_cv in {96, 144, 336} (3.2x Nyquist for Fourier order 7)
 M_CHORD = int(os.environ.get("PROXIMA_M_CHORD", "2"))
 CHORD_CONTRACT = float(os.environ.get("PROXIMA_CHORD_CONTRACT", "0.55"))
 USE_GA = os.environ.get("PROXIMA_USE_GA", "1") != "0"
-MAX_RETRIES = int(os.environ.get("PROXIMA_MAX_RETRIES", "0"))
 S16_MAX_STEPS = int(os.environ.get("PROXIMA_S16_MAX", "4"))
 S24_MAX_STEPS = int(os.environ.get("PROXIMA_S24_MAX", "3"))
 S16_OFF_STEPS = int(os.environ.get("PROXIMA_S16_OFF", "6"))
 S24_OFF_STEPS = int(os.environ.get("PROXIMA_S24_OFF", "4"))
-MAX_P_CC = 112
-MAX_S = 900
-
-_dB_arc_base = jnp.asarray(
-    base.precompute_bases(5, 9, n_modes=15, n_pts=P_ARC, n_th=4, n_ze=4, nfp=3)[1],
-    jnp.float32,
-)
+MAX_P_CC = 128
+MAX_S = 840
 
 
 def _pad1d(a, target_len):
@@ -82,76 +78,156 @@ def _pad1d(a, target_len):
     return jnp.concatenate([a, jnp.zeros((target_len - n,), a.dtype)], axis=0)
 
 
-def _pad2d_last(a, target_len):
-    n = a.shape[1]
-    if n == target_len:
-        return a
-    return jnp.concatenate([a, jnp.zeros((a.shape[0], target_len - n), a.dtype)], axis=1)
+def _effective_geom_reqs(reqs):
+    """Smooth absolute clearance floor for ultra-small req_cp/req_cc (< 0.28).
+
+    M=9,N=10 DESC equilibrium surfaces can bulge up to ~0.14-0.16*a beyond the (5,9) input boundary.
+    Strictly 0.0 when req >= 0.28 (zero perturbation on medium/tight strata or n=60).
+    """
+    cp_bulge = jnp.float32(0.22) * jnp.clip((jnp.float32(0.28) - reqs[1]) / jnp.float32(0.23), 0.0, 1.0)
+    cc_bulge = jnp.float32(0.05) * jnp.clip((jnp.float32(0.28) - reqs[0]) / jnp.float32(0.23), 0.0, 1.0)
+    cc_eff = jnp.maximum(reqs[0], jnp.float32(1e-3)) + cc_bulge
+    cp_eff = jnp.maximum(reqs[1], jnp.float32(1e-3)) + cp_bulge
+    return cc_eff, cp_eff
 
 
-def precompute_halfperiod_surf(n_pol, n_tor, n_th, n_ze, nfp=3, stagger=False):
-    N_tor = (n_tor - 1) // 2
+def surf_basis_half_compact_fix(n_th, n_ze, stagger=False):
+    """Compact 2-matrix (cos_s, sin_s) nfp=3 half-period [0, pi/3] surface basis (saves ~1.06M params)."""
     if stagger:
-        th = (np.arange(n_th, dtype=np.float64) + 0.5) * (2.0 * np.pi / n_th)
-        ze = (np.arange(n_ze, dtype=np.float64) + 0.5) * (np.pi / (nfp * n_ze))
+        u_s = (np.arange(n_th, dtype=np.float32) + 0.5) * (2.0 * np.pi / n_th)
+        v_s = (np.arange(n_ze, dtype=np.float32) + 0.5) * (np.pi / n_ze)
+        w_v = np.full(n_ze, 1.0 / n_ze, dtype=np.float32)
     else:
-        th = np.linspace(0.0, 2.0 * np.pi, n_th, endpoint=False)
-        ze = np.linspace(0.0, np.pi / nfp, n_ze, endpoint=True)
-    TH, ZE = np.meshgrid(th, ze, indexing="ij")
-    ms = np.arange(n_pol)[:, None]
-    ns_s = np.arange(-N_tor, N_tor + 1)[None, :]
-    ang = ms[None, None, :, :] * TH[:, :, None, None] - ns_s[None, None, :, :] * (nfp * ZE[:, :, None, None])
-    cos_a = np.cos(ang).astype(np.float32)
-    sin_a = np.sin(ang).astype(np.float32)
-    dcos_dth = (-ms[None, None, :, :] * sin_a).reshape(n_th * n_ze, n_pol * n_tor).astype(np.float32)
-    dcos_dze = (ns_s[None, None, :, :] * nfp * sin_a).reshape(n_th * n_ze, n_pol * n_tor).astype(np.float32)
-    dsin_dth = (ms[None, None, :, :] * cos_a).reshape(n_th * n_ze, n_pol * n_tor).astype(np.float32)
-    dsin_dze = (-ns_s[None, None, :, :] * nfp * cos_a).reshape(n_th * n_ze, n_pol * n_tor).astype(np.float32)
-    cos_a = cos_a.reshape(n_th * n_ze, n_pol * n_tor).astype(np.float32)
-    sin_a = sin_a.reshape(n_th * n_ze, n_pol * n_tor).astype(np.float32)
-    cos_ze = np.cos(ZE).reshape(n_th * n_ze).astype(np.float32)
-    sin_ze = np.sin(ZE).reshape(n_th * n_ze).astype(np.float32)
-    return [jnp.asarray(x, jnp.float32) for x in (cos_a, sin_a, dcos_dth, dcos_dze, dsin_dth, dsin_dze, cos_ze, sin_ze)]
+        u_s = np.linspace(0.0, 2.0 * np.pi, n_th, endpoint=False, dtype=np.float32)
+        v_s = np.linspace(0.0, np.pi, n_ze, endpoint=True, dtype=np.float32)
+        w_v = np.ones(n_ze, dtype=np.float32)
+        if n_ze > 1:
+            w_v[0] = 0.5
+            w_v[-1] = 0.5
+            w_v /= float(n_ze - 1)
+    US, VS = np.meshgrid(u_s, v_s, indexing="ij")
+    ms_s = np.arange(5, dtype=np.float32)[:, None]
+    ns_s = np.arange(-4, 5, dtype=np.float32)[None, :]
+    ang = ms_s[None, None, :, :] * US[:, :, None, None] - ns_s[None, None, :, :] * VS[:, :, None, None]
+    cos_s = jnp.asarray(np.cos(ang).reshape(n_th * n_ze, 45), jnp.float32)
+    sin_s = jnp.asarray(np.sin(ang).reshape(n_th * n_ze, 45), jnp.float32)
+    ms_f = jnp.asarray(np.broadcast_to(ms_s, (5, 9)).reshape(45), jnp.float32)
+    ns_f = jnp.asarray(np.broadcast_to(ns_s, (5, 9)).reshape(45), jnp.float32)
+    ze_s = (VS / 3.0).reshape(n_th * n_ze).astype(np.float32)
+    cos_ze = jnp.asarray(np.cos(ze_s), jnp.float32)
+    sin_ze = jnp.asarray(np.sin(ze_s), jnp.float32)
+    w_quad = jnp.asarray(np.broadcast_to(w_v[None, :] / float(n_th), (n_th, n_ze)).reshape(n_th * n_ze), jnp.float32)
+    return cos_s, sin_s, ms_f, ns_f, cos_ze, sin_ze, w_quad
 
 
 def make_surf_geom(n_th, n_ze, stagger=False):
-    cos_a, sin_a, dcos_dth, dcos_dze, dsin_dth, dsin_dze, cos_ze, sin_ze = precompute_halfperiod_surf(
-        5, 9, n_th, n_ze, 3, stagger=stagger
-    )
+    """Precompute half-period surface points, unit normals, SGEMM keys, and dual tangent-cell basis."""
+    cos_s, sin_s, ms_f, ns_f, cze, sze, w_quad = surf_basis_half_compact_fix(n_th, n_ze, stagger=stagger)
+    dth_max = jnp.float32(np.pi / n_th)
+    dze_max = jnp.float32(0.5 * np.pi / (3.0 * max(n_ze - 1, 1)))
+    neg_ms = -ms_f
+    pos_3ns = jnp.float32(3.0) * ns_f
+    neg_3ns = jnp.float32(-3.0) * ns_f
 
     def eval_surf(rc_n, zs_n):
-        R_s, Z_s = cos_a @ rc_n, sin_a @ zs_n
-        dR_th, dR_ze = dcos_dth @ rc_n, dcos_dze @ rc_n
-        dZ_th, dZ_ze = dsin_dth @ zs_n, dsin_dze @ zs_n
-        sx_1, sy_1, sz_1 = R_s * cos_ze, R_s * sin_ze, Z_s
-        sx, sy, sz = sx_1[:, None], sy_1[:, None], sz_1[:, None]
-        ethx, ethy, ethz = dR_th * cos_ze, dR_th * sin_ze, dZ_th
-        ezex, ezey, ezez = dR_ze * cos_ze - R_s * sin_ze, dR_ze * sin_ze + R_s * cos_ze, dZ_ze
+        R_s = cos_s @ rc_n
+        Z_s = sin_s @ zs_n
+        dR_th = sin_s @ (neg_ms * rc_n)
+        dR_ze = sin_s @ (pos_3ns * rc_n)
+        dZ_th = cos_s @ (ms_f * zs_n)
+        dZ_ze = cos_s @ (neg_3ns * zs_n)
+        sx1, sy1, sz1 = R_s * cze, R_s * sze, Z_s
+        sx, sy, sz = sx1[:, None], sy1[:, None], sz1[:, None]
+        ethx, ethy, ethz = dR_th * cze, dR_th * sze, dZ_th
+        ezex, ezey, ezez = dR_ze * cze - R_s * sze, dR_ze * sze + R_s * cze, dZ_ze
         nvx = ethy * ezez - ethz * ezey
         nvy = ethz * ezex - ethx * ezez
         nvz = ethx * ezey - ethy * ezex
-        inv_nv = jax.lax.rsqrt(nvx * nvx + nvy * nvy + nvz * nvz + 1e-12)
-        nx, ny, nz = (nvx * inv_nv)[:, None], (nvy * inv_nv)[:, None], (nvz * inv_nv)[:, None]
-        mr_unit = jnp.sqrt(jnp.abs(2.0 * jnp.mean(R_s * dZ_th)) + 1e-8)
-        neg_S = jnp.stack([-sx_1, -sy_1, -sz_1], axis=1)
-        neg2_S = jnp.float32(-2.0) * jnp.stack([sx_1, sy_1, sz_1], axis=1)
-        s2 = (sx_1 * sx_1 + sy_1 * sy_1 + sz_1 * sz_1)[:, None]
-        return sx, sy, sz, nx, ny, nz, neg_S, neg2_S, s2, mr_unit
+        inv_nv = jax.lax.rsqrt(nvx * nvx + nvy * nvy + nvz * nvz + jnp.float32(1e-12))
+        nx, ny, nz = nvx * inv_nv, nvy * inv_nv, nvz * inv_nv
+        neg_S = jnp.concatenate([-sx, -sy, -sz], axis=1)
+        gtt = ethx * ethx + ethy * ethy + ethz * ethz
+        gzz = ezex * ezex + ezey * ezey + ezez * ezez
+        gtz = ethx * ezex + ethy * ezey + ethz * ezez
+        inv_det = jnp.float32(1.0) / jnp.maximum(gtt * gzz - gtz * gtz, jnp.float32(1e-12))
+        dtx = (gzz * ethx - gtz * ezex) * inv_det
+        dty = (gzz * ethy - gtz * ezey) * inv_det
+        dtz = (gzz * ethz - gtz * ezez) * inv_det
+        dzx = (gtt * ezex - gtz * ethx) * inv_det
+        dzy = (gtt * ezey - gtz * ethy) * inv_det
+        dzz = (gtt * ezez - gtz * ethz) * inv_det
+        # Spectrally accurate trapezoidal integral for minor radius a / R0
+        mr_unit = jnp.sqrt(jnp.abs(jnp.float32(2.0) * jnp.sum(w_quad * R_s * dZ_th)) + jnp.float32(1e-8))
+        return (
+            sx, sy, sz, sx1, sy1, sz1, nx, ny, nz, neg_S,
+            ethx, ethy, ethz, ezex, ezey, ezez,
+            dtx, dty, dtz, dzx, dzy, dzz, dth_max, dze_max, mr_unit,
+        )
 
     return eval_surf
 
 
+def _surf_cell_proj(
+    sx1, sy1, sz1, ethx, ethy, ethz, ezex, ezey, ezez,
+    dtx, dty, dtz, dzx, dzy, dzz, dth_max, dze_max, px, py, pz,
+):
+    """Local 2x2 non-orthogonal tangent-cell projection for continuous coil-to-plasma distance."""
+    dx, dy, dz = px - sx1, py - sy1, pz - sz1
+    dth = jnp.clip(dx * dtx + dy * dty + dz * dtz, -dth_max, dth_max)
+    dze = jnp.clip(dx * dzx + dy * dzy + dz * dzz, -dze_max, dze_max)
+    return sx1 + dth * ethx + dze * ezex, sy1 + dth * ethy + dze * ezey, sz1 + dth * ethz + dze * ezez
+
+
+def _seg_proj_bidir_1d(qx, qy, qz, apx_1, apy_1, apz_1, base_idx, p_j, P_cc):
+    """Exact bidirectional point-to-polyline projection using 1D gathers on flattened coil points."""
+    p_f = (p_j + 1) % P_cc
+    p_b = (p_j + (P_cc - 1)) % P_cc
+    idx_j = base_idx + p_j
+    idx_f = base_idx + p_f
+    idx_b = base_idx + p_b
+    ax, ay, az = apx_1[idx_j], apy_1[idx_j], apz_1[idx_j]
+
+    abfx, abfy, abfz = apx_1[idx_f] - ax, apy_1[idx_f] - ay, apz_1[idx_f] - az
+    t_f = jnp.clip(
+        ((qx - ax) * abfx + (qy - ay) * abfy + (qz - az) * abfz)
+        / (abfx * abfx + abfy * abfy + abfz * abfz + jnp.float32(1e-10)),
+        0.0,
+        1.0,
+    )
+    dfx, dfy, dfz = qx - (ax + t_f * abfx), qy - (ay + t_f * abfy), qz - (az + t_f * abfz)
+    d2_f = dfx * dfx + dfy * dfy + dfz * dfz
+
+    abbx, abby, abbz = apx_1[idx_b] - ax, apy_1[idx_b] - ay, apz_1[idx_b] - az
+    t_b = jnp.clip(
+        ((qx - ax) * abbx + (qy - ay) * abby + (qz - az) * abbz)
+        / (abbx * abbx + abby * abby + abbz * abbz + jnp.float32(1e-10)),
+        0.0,
+        1.0,
+    )
+    dbx, dby, dbz = qx - (ax + t_b * abbx), qy - (ay + t_b * abby), qz - (az + t_b * abbz)
+    d2_b = dbx * dbx + dby * dby + dbz * dbz
+
+    use_b = d2_b < d2_f
+    return (
+        jnp.where(use_b, dbx, dfx),
+        jnp.where(use_b, dby, dfy),
+        jnp.where(use_b, dbz, dfz),
+        jnp.where(use_b, t_b, t_f),
+        jnp.where(use_b, p_b, p_f),
+    )
+
+
 def chol_factor_inv(M):
-    """Exact recursive BLAS-3 Cholesky inverse L^{-1} (zero ONNX Loop/ScatterND, ~1.5ms on 1-core ORT)."""
+    """Exact recursive BLAS-3 Cholesky inverse L^{-1} (zero ONNX Loop/ScatterND)."""
     n = M.shape[0]
     if n == 1:
-        return 1.0 / jnp.sqrt(jnp.maximum(M, 1e-8))
+        return jnp.float32(1.0) / jnp.sqrt(jnp.maximum(M, jnp.float32(1e-8)))
     if n == 2:
-        l00 = jnp.sqrt(jnp.maximum(M[0, 0], 1e-8))
-        i00 = 1.0 / l00
+        l00 = jnp.sqrt(jnp.maximum(M[0, 0], jnp.float32(1e-8)))
+        i00 = jnp.float32(1.0) / l00
         l10 = M[1, 0] * i00
-        l11 = jnp.sqrt(jnp.maximum(M[1, 1] - l10 * l10, 1e-8))
-        i11 = 1.0 / l11
+        l11 = jnp.sqrt(jnp.maximum(M[1, 1] - l10 * l10, jnp.float32(1e-8)))
+        i11 = jnp.float32(1.0) / l11
         z = jnp.zeros_like(l00)
         return jnp.stack([jnp.stack([i00, z]), jnp.stack([-l10 * i00 * i11, i11])])
     m = n // 2
@@ -186,232 +262,59 @@ def _sym_coords(cx5, cy5, cz5):
     return apx, apy, apz
 
 
-def _biotsavart_fe_sgemm(cm, ci, B_bs, dB_bs_dt, surf):
-    """Exact BLAS-3 SGEMM Biot-Savart normal field error (~1.5ms on 30x30, ~1e-6 FP32 error)."""
-    sx, sy, sz, nx, ny, nz, _, neg2_S, s2, _ = surf
-    P = B_bs.shape[1]
-    M_bs = 30 * P
+def _biotsavart_prep_fix(cm, ci, B_bs, dB_bs_dt, P_bs):
+    """Shared Biot-Savart coil source prep for SGEMM forward and SO(3) Jacobian."""
+    M_bs = 30 * P_bs
     c0x, c0y, c0z = cm[:, 0, :] @ B_bs, cm[:, 1, :] @ B_bs, cm[:, 2, :] @ B_bs
     dc0x, dc0y, dc0z = cm[:, 0, :] @ dB_bs_dt, cm[:, 1, :] @ dB_bs_dt, cm[:, 2, :] @ dB_bs_dt
     px, py, pz = _sym_coords(c0x, c0y, c0z)
     dlx, dly, dlz = _sym_coords(dc0x, dc0y, dc0z)
     pxf, pyf, pzf = px.reshape(M_bs), py.reshape(M_bs), pz.reshape(M_bs)
     dlxf, dlyf, dlzf = dlx.reshape(M_bs), dly.reshape(M_bs), dlz.reshape(M_bs)
-    I_rep = jnp.repeat((s_sym[:, None] * ci[None, :]).reshape(30), P)[None, :]
+    all_I = jnp.repeat((s_sym[:, None] * ci[None, :]).reshape(30), P_bs)[None, :]
     P_mat = jnp.stack([pxf, pyf, pzf], axis=0)  # (3, M_bs)
     p2 = (pxf * pxf + pyf * pyf + pzf * pzf)[None, :]
-    d2 = jnp.maximum(s2 + p2 + neg2_S @ P_mat, 1e-8)
-    r_inv = jax.lax.rsqrt(d2)
-    ww = I_rep * (r_inv * r_inv * r_inv)
     Q = jnp.stack([
         dlxf, dlyf, dlzf,
         dlyf * pzf - dlzf * pyf,
         dlzf * pxf - dlxf * pzf,
         dlxf * pyf - dlyf * pxf,
     ], axis=1)  # (M_bs, 6)
-    UV = ww @ Q  # (S, 6)
-    Bx = sz[:, 0] * UV[:, 1] - sy[:, 0] * UV[:, 2] - UV[:, 3]
-    By = sx[:, 0] * UV[:, 2] - sz[:, 0] * UV[:, 0] - UV[:, 4]
-    Bz = sy[:, 0] * UV[:, 0] - sx[:, 0] * UV[:, 1] - UV[:, 5]
-    fe = (Bx * nx[:, 0] + By * ny[:, 0] + Bz * nz[:, 0]) * jax.lax.rsqrt(Bx * Bx + By * By + Bz * Bz + 1e-12)
-    return fe
+    return c0x, c0y, c0z, dc0x, dc0y, dc0z, all_I, P_mat, p2, Q
 
 
-def _closest_cp_cc_sgemm(cc0x, cc0y, cc0z, neg_S, P_cc):
-    """Exact full-resolution nearest-neighbor search (used inside eval_metrics_30 / eval_cc_cp_30)."""
-    N_C0 = 5 * P_cc
-    M_cc = 30 * P_cc
-    apx, apy, apz = _sym_coords(cc0x, cc0y, cc0z)
-    apx30, apy30, apz30 = apx.reshape(30, P_cc), apy.reshape(30, P_cc), apz.reshape(30, P_cc)
-    apx1, apy1, apz1 = apx30.reshape(M_cc), apy30.reshape(M_cc), apz30.reshape(M_cc)
-    A_T = jnp.stack([apx1, apy1, apz1], axis=0)  # (3, M_cc)
-    ha2 = jnp.float32(0.5) * (apx1 * apx1 + apy1 * apy1 + apz1 * apz1)
-
-    idx_cp = jnp.argmin(neg_S @ A_T + ha2[None, :], axis=1)
-
-    c0x1, c0y1, c0z1 = cc0x.reshape(N_C0), cc0y.reshape(N_C0), cc0z.reshape(N_C0)
-    neg_C0 = jnp.stack([-c0x1, -c0y1, -c0z1], axis=1)
-
-    s0 = neg_C0 @ A_T[:, :N_C0] + ha2[None, :N_C0]
-    s0_m = jnp.where(SAME_C0, jnp.float32(1e9), s0.reshape(5, P_cc, 5, P_cc)).reshape(N_C0, N_C0)
-    idx_0 = jnp.argmin(s0_m, axis=1)
-    val_0 = ha2[idx_0] - (c0x1 * apx1[idx_0] + c0y1 * apy1[idx_0] + c0z1 * apz1[idx_0])
-
-    sr = neg_C0 @ A_T[:, N_C0:] + ha2[None, N_C0:]
-    idx_r = jnp.argmin(sr, axis=1) + jnp.int32(N_C0)
-    val_r = ha2[idx_r] - (c0x1 * apx1[idx_r] + c0y1 * apy1[idx_r] + c0z1 * apz1[idx_r])
-    idx_cc = jnp.where(val_0 < val_r, idx_0, idx_r).reshape(5, P_cc)
-    return idx_cp, idx_cc, apx30, apy30, apz30, apx1, apy1, apz1
-
-
-def _closest_cp_cc_c2f(cc0x, cc0y, cc0z, neg_S, P_cc, stride=4):
-    """2-stage Top-2-coil coarse-to-fine nearest-neighbor search (2.5x faster in s30_asm, exact across coil boundaries)."""
-    if stride <= 1:
-        return _closest_cp_cc_sgemm(cc0x, cc0y, cc0z, neg_S, P_cc)
-    P_c = P_cc // stride
-    N_C0 = 5 * P_cc
-    M_cc = 30 * P_cc
-    M_c = 30 * P_c
-    apx, apy, apz = _sym_coords(cc0x, cc0y, cc0z)
-    apx30, apy30, apz30 = apx.reshape(30, P_cc), apy.reshape(30, P_cc), apz.reshape(30, P_cc)
-    apx1, apy1, apz1 = apx30.reshape(M_cc), apy30.reshape(M_cc), apz30.reshape(M_cc)
-
-    apx_c = apx30[:, ::stride].reshape(M_c)
-    apy_c = apy30[:, ::stride].reshape(M_c)
-    apz_c = apz30[:, ::stride].reshape(M_c)
-    Ac_T = jnp.stack([apx_c, apy_c, apz_c], axis=0)  # (3, M_c)
-    ha2_c = jnp.float32(0.5) * (apx_c * apx_c + apy_c * apy_c + apz_c * apz_c)
-    half_w = stride - 1
-    offs = jnp.arange(-half_w, half_w + 1, dtype=jnp.int32)  # (W,)
-    W = offs.shape[0]
-    S = neg_S.shape[0]
-
-    # cp: coarse (S, 30, P_c) -> Top-2 coils x W local fine points = 2*W exact candidates
-    sc_cp = (neg_S @ Ac_T + ha2_c[None, :]).reshape(S, 30, P_c)
-    q_cp_per_coil = jnp.argmin(sc_cp, axis=-1)  # (S, 30)
-    d_cp_per_coil = jnp.min(sc_cp, axis=-1)     # (S, 30)
-    _, c_cp_top2 = jax.lax.top_k(-d_cp_per_coil, 2)  # (S, 2)
-    q_cp_top2 = jnp.take_along_axis(q_cp_per_coil, c_cp_top2, axis=-1)  # (S, 2)
-    cp_coils_cand = jnp.repeat(c_cp_top2, W, axis=1)  # (S, 2*W)
-    cp_q_cand = (((q_cp_top2 * stride)[:, :, None] + offs[None, None, :]) % P_cc).reshape(S, 2 * W)
-    cx_f = apx30[cp_coils_cand, cp_q_cand]
-    cy_f = apy30[cp_coils_cand, cp_q_cand]
-    cz_f = apz30[cp_coils_cand, cp_q_cand]
-    d2_cp = (cx_f + neg_S[:, 0:1]) ** 2 + (cy_f + neg_S[:, 1:2]) ** 2 + (cz_f + neg_S[:, 2:3]) ** 2
-    best_cp = jnp.argmin(d2_cp, axis=1)
-    best_coil_cp = jnp.take_along_axis(cp_coils_cand, best_cp[:, None], axis=1)[:, 0]
-    best_q_cp = jnp.take_along_axis(cp_q_cand, best_cp[:, None], axis=1)[:, 0]
-    idx_cp = best_coil_cp * P_cc + best_q_cp
-
-    # cc: coarse (5, P_cc, 30, P_c) -> Top-2 distinct non-self coils x W local fine points
-    c0x1, c0y1, c0z1 = cc0x.reshape(N_C0), cc0y.reshape(N_C0), cc0z.reshape(N_C0)
-    neg_C0 = jnp.stack([-c0x1, -c0y1, -c0z1], axis=1)
-    sc_cc = (neg_C0 @ Ac_T + ha2_c[None, :]).reshape(5, P_cc, 30, P_c)
-    q_cc_per_coil = jnp.argmin(sc_cc, axis=-1).reshape(N_C0, 30)
-    d_cc_per_coil = jnp.where(SELF_COIL_30, jnp.float32(1e9), jnp.min(sc_cc, axis=-1)).reshape(N_C0, 30)
-    _, c_cc_top2 = jax.lax.top_k(-d_cc_per_coil, 2)  # (N_C0, 2)
-    q_cc_top2 = jnp.take_along_axis(q_cc_per_coil, c_cc_top2, axis=-1)  # (N_C0, 2)
-    cc_coils_cand = jnp.repeat(c_cc_top2, W, axis=1)  # (N_C0, 2*W)
-    cc_q_cand = (((q_cc_top2 * stride)[:, :, None] + offs[None, None, :]) % P_cc).reshape(N_C0, 2 * W)
-    ax_f = apx30[cc_coils_cand, cc_q_cand]
-    ay_f = apy30[cc_coils_cand, cc_q_cand]
-    az_f = apz30[cc_coils_cand, cc_q_cand]
-    d2_cc = (ax_f - c0x1[:, None]) ** 2 + (ay_f - c0y1[:, None]) ** 2 + (az_f - c0z1[:, None]) ** 2
-    best_cc = jnp.argmin(d2_cc, axis=1)
-    best_coil_cc = jnp.take_along_axis(cc_coils_cand, best_cc[:, None], axis=1)[:, 0]
-    best_q_cc = jnp.take_along_axis(cc_q_cand, best_cc[:, None], axis=1)[:, 0]
-    idx_cc = (best_coil_cc * P_cc + best_q_cc).reshape(5, P_cc)
-    return idx_cp, idx_cc, apx30, apy30, apz30, apx1, apy1, apz1
-
-
-def _bidir_seg_proj(cx5, cy5, cz5, apx30, apy30, apz30, idx_cc, P_cc):
-    cj, nq = idx_cc // P_cc, idx_cc % P_cc
-    nq_f = (nq + 1) % P_cc
-    nq_b = (nq - 1) % P_cc
-    ax, ay, az = apx30[cj, nq], apy30[cj, nq], apz30[cj, nq]
-
-    abx_f, aby_f, abz_f = apx30[cj, nq_f] - ax, apy30[cj, nq_f] - ay, apz30[cj, nq_f] - az
-    tf = jnp.clip(
-        ((cx5 - ax) * abx_f + (cy5 - ay) * aby_f + (cz5 - az) * abz_f)
-        / (abx_f * abx_f + aby_f * aby_f + abz_f * abz_f + 1e-10),
-        0.0,
-        1.0,
-    )
-    dxf, dyf, dzf = cx5 - (ax + tf * abx_f), cy5 - (ay + tf * aby_f), cz5 - (az + tf * abz_f)
-    d2_f = dxf * dxf + dyf * dyf + dzf * dzf
-
-    abx_b, aby_b, abz_b = apx30[cj, nq_b] - ax, apy30[cj, nq_b] - ay, apz30[cj, nq_b] - az
-    tb = jnp.clip(
-        ((cx5 - ax) * abx_b + (cy5 - ay) * aby_b + (cz5 - az) * abz_b)
-        / (abx_b * abx_b + aby_b * aby_b + abz_b * abz_b + 1e-10),
-        0.0,
-        1.0,
-    )
-    dxb, dyb, dzb = cx5 - (ax + tb * abx_b), cy5 - (ay + tb * aby_b), cz5 - (az + tb * abz_b)
-    d2_b = dxb * dxb + dyb * dyb + dzb * dzb
-
-    use_f = d2_f <= d2_b
-    dx = jnp.where(use_f, dxf, dxb)
-    dy = jnp.where(use_f, dyf, dyb)
-    dz = jnp.where(use_f, dzf, dzb)
-    t_seg = jnp.where(use_f, tf, tb)
-    nq_end = jnp.where(use_f, nq_f, nq_b)
-    d_cc = jnp.sqrt(jnp.minimum(d2_f, d2_b) + 1e-10)
-    return d_cc, dx, dy, dz, cj, nq, nq_end, t_seg
-
-
-def make_metrics_checker(n_th, n_ze, P_bs, P_cc, P_cv):
-    bases_bs = base.precompute_bases(5, 9, n_modes=15, n_pts=P_bs, n_th=4, n_ze=4, nfp=3)
-    bases_cc = base.precompute_bases(5, 9, n_modes=15, n_pts=P_cc, n_th=4, n_ze=4, nfp=3)
-    bases_cv = base.precompute_bases(5, 9, n_modes=15, n_pts=P_cv, n_th=4, n_ze=4, nfp=3)
-    B_bs = jnp.asarray(bases_bs[0], jnp.float32)
-    dB_bs_dt = jnp.asarray(bases_bs[1], jnp.float32) * jnp.float32(2.0 * np.pi / P_bs)
-    B_cc = jnp.asarray(bases_cc[0], jnp.float32)
-    dB_cv, d2B_cv = jnp.asarray(bases_cv[1], jnp.float32), jnp.asarray(bases_cv[2], jnp.float32)
-
-    def eval_cc_cp(xv, surf):
-        sx, sy, sz, _, _, _, neg_S, _, _, mr_unit = surf
-        cm = xv[:225].reshape(5, 3, 15)
-        ccx, ccy, ccz = cm[:, 0, :] @ B_cc, cm[:, 1, :] @ B_cc, cm[:, 2, :] @ B_cc
-        idx_cp, idx_cc, apx30, apy30, apz30, apx1, apy1, apz1 = _closest_cp_cc_sgemm(
-            ccx, ccy, ccz, neg_S, P_cc
-        )
-        d_cc, _, _, _, _, _, _, _ = _bidir_seg_proj(ccx, ccy, ccz, apx30, apy30, apz30, idx_cc, P_cc)
-        min_cc = jnp.min(d_cc) / mr_unit
-        min_cp = (
-            jnp.sqrt(
-                jnp.min((sx[:, 0] - apx1[idx_cp]) ** 2 + (sy[:, 0] - apy1[idx_cp]) ** 2 + (sz[:, 0] - apz1[idx_cp]) ** 2)
-                + 1e-8
-            )
-            / mr_unit
-        )
-        return min_cc, min_cp
-
-    def eval_metrics(xv, surf):
-        _, _, _, _, _, _, _, _, _, mr_unit = surf
-        cm = xv[:225].reshape(5, 3, 15)
-        ci = xv[225:] * 1e5
-        min_cc, min_cp = eval_cc_cp(xv, surf)
-
-        dcx, dcy, dcz = cm[:, 0, :] @ dB_cv, cm[:, 1, :] @ dB_cv, cm[:, 2, :] @ dB_cv
-        d2x, d2y, d2z = cm[:, 0, :] @ d2B_cv, cm[:, 1, :] @ d2B_cv, cm[:, 2, :] @ d2B_cv
-        cxx, cxy, cxz = dcy * d2z - dcz * d2y, dcz * d2x - dcx * d2z, dcx * d2y - dcy * d2x
-        spd2 = dcx * dcx + dcy * dcy + dcz * dcz + 1e-8
-        max_cv = jnp.max(jnp.sqrt(cxx * cxx + cxy * cxy + cxz * cxz + 1e-10) / (spd2 * jnp.sqrt(spd2))) * mr_unit
-
-        fe = _biotsavart_fe_sgemm(cm, ci, B_bs, dB_bs_dt, surf)
-        max_fe = jnp.max(jnp.abs(fe))
-        return min_cc, min_cp, max_cv, max_fe
-
-    return eval_metrics, eval_cc_cp
-
-
-def metrics_to_viol4(min_cc, min_cp, max_cv, max_fe, reqs):
-    v_cc = jnp.maximum(0.0, reqs[0] * 1.04 - min_cc) / reqs[0]
-    v_cp = jnp.maximum(0.0, reqs[1] * 1.04 - min_cp) / reqs[1]
-    v_cv = jnp.maximum(0.0, max_cv - reqs[2] * 0.90) / reqs[2]
-    v_fe = jnp.maximum(0.0, max_fe - reqs[3] * 0.84) / reqs[3]
-    return jnp.array([v_fe, v_cc, v_cp, v_cv])
-
-
-def metrics_ok_x0(min_cc, min_cp, max_cv, max_fe, reqs):
-    return (
-        (min_cc >= reqs[0] * 1.015)
-        & (min_cp >= reqs[1] * 1.015)
-        & (max_cv <= reqs[2] * 0.975)
-        & (max_fe <= reqs[3] * 0.91)
-    )
+def _biotsavart_eval_surf(P_mat, p2, all_I, Q, surf_geom):
+    """Exact BLAS-3 SGEMM Biot-Savart evaluation on a surface grid."""
+    sx1, sy1, sz1, nx, ny, nz, neg_S = surf_geom[3], surf_geom[4], surf_geom[5], surf_geom[6], surf_geom[7], surf_geom[8], surf_geom[9]
+    neg2_S = jnp.float32(2.0) * neg_S
+    s2 = (sx1 * sx1 + sy1 * sy1 + sz1 * sz1)[:, None]
+    d2 = jnp.maximum(s2 + p2 + neg2_S @ P_mat, jnp.float32(1e-8))
+    r_inv = jax.lax.rsqrt(d2)
+    ww = all_I * (r_inv * r_inv * r_inv)
+    UV = ww @ Q
+    Bx = sz1 * UV[:, 1] - sy1 * UV[:, 2] - UV[:, 3]
+    By = sx1 * UV[:, 2] - sz1 * UV[:, 0] - UV[:, 4]
+    Bz = sy1 * UV[:, 0] - sx1 * UV[:, 1] - UV[:, 5]
+    B2 = Bx * Bx + By * By + Bz * Bz + jnp.float32(1e-12)
+    inv_B = jax.lax.rsqrt(B2)
+    Bn = Bx * nx + By * ny + Bz * nz
+    fe = Bn * inv_B
+    return fe, Bx, By, Bz, B2, inv_B, Bn
 
 
 def _so3_fe_jac_rows(
     sx_r, sy_r, sz_r, nx_r, ny_r, nz_r,
     Bx_r, By_r, Bz_r, B2_r, inv_B_r, Bn_r,
-    r_inv_r, all_I, Q, c0xf, c0yf, c0zf, dc0xf, dc0yf, dc0zf,
+    P_mat, p2, all_I, Q, c0xf, c0yf, c0zf, dc0xf, dc0yf, dc0zf,
     B_bs_T, dB_bs_dt_T, P_bs, dr_scale,
 ):
     """SO(3)-equivariant weighted Biot-Savart Jacobian J_fe_w (R, 230) on R selected rows."""
     R = sx_r.shape[0]
     K_bs = 5 * P_bs
+    neg2_S_r = jnp.float32(-2.0) * jnp.concatenate([sx_r, sy_r, sz_r], axis=1)
+    s2_r = sx_r * sx_r + sy_r * sy_r + sz_r * sz_r
+    d2_r = jnp.maximum(s2_r + p2 + neg2_S_r @ P_mat, jnp.float32(1e-8))
+    r_inv_r = jax.lax.rsqrt(d2_r)
     r2_inv_r = r_inv_r * r_inv_r
     inv_r3_r = r_inv_r * r2_inv_r
     ww_r = all_I * inv_r3_r
@@ -423,9 +326,9 @@ def _so3_fe_jac_rows(
     su_x, su_y, su_z = sy_r * uz - sz_r * uy, sz_r * ux - sx_r * uz, sx_r * uy - sy_r * ux
     U_mat = jnp.concatenate([su_x, su_y, su_z, -ux, -uy, -uz], axis=1)  # (R, 6)
     ucr = U_mat @ Q.T  # (R, M_bs)
-    J_ci = jnp.sum((ucr * inv_r3_r).reshape(R, 6, 5, P_bs) * s_sym[None, :, None, None], axis=(1, 3)) * 1e5
+    J_ci = jnp.sum((ucr * inv_r3_r).reshape(R, 6, 5, P_bs) * s_sym[None, :, None, None], axis=(1, 3)) * jnp.float32(1e5)
 
-    cw = (3.0 * ucr * r2_inv_r) * ww_r
+    cw = (jnp.float32(3.0) * ucr * r2_inv_r) * ww_r
     W5 = jnp.matmul(R_MAT5[None, :, :], ww_r.reshape(R, 6, K_bs))
     C6 = jnp.matmul(R_MAT6[None, :, :], cw.reshape(R, 6, K_bs))
     W00, W10, W01, W11, W22 = W5[:, 0], W5[:, 1], W5[:, 2], W5[:, 3], W5[:, 4]
@@ -446,133 +349,407 @@ def _so3_fe_jac_rows(
     return jnp.concatenate([J_cm, J_ci], axis=-1)
 
 
-def make_stage_components(
-    n_th, n_ze, P_bs, P_cc, P_cv,
-    spec_mult=1.0, cv_margin=0.88, ok_margins=(0.86, 0.84, 1.05, 1.05),
-    c2f_stride=4, pad_ctx=True,
-):
-    """Build active-row compressed Jacobian assembler and lightweight trial evaluator for a stage."""
+def _closest_cp_cc_top2_c2f(cc0x, cc0y, cc0z, neg_S, P_cc, c_i_idx, sc_ids, row_sc_off, stride=4):
+    """Top-2-coil coarse-to-fine nearest-neighbor search for cp & Top-2 distinct non-self coils cc."""
+    N_C0 = 5 * P_cc
+    M_cc = 30 * P_cc
+    apx, apy, apz = _sym_coords(cc0x, cc0y, cc0z)
+    apx_sc, apy_sc, apz_sc = apx.reshape(30, P_cc), apy.reshape(30, P_cc), apz.reshape(30, P_cc)
+    apx_1, apy_1, apz_1 = apx_sc.reshape(M_cc), apy_sc.reshape(M_cc), apz_sc.reshape(M_cc)
+    c0x_1, c0y_1, c0z_1 = cc0x.reshape(N_C0), cc0y.reshape(N_C0), cc0z.reshape(N_C0)
+
+    if stride <= 1:
+        A_T = jnp.stack([apx_1, apy_1, apz_1], axis=0)
+        ha2 = jnp.float32(0.5) * (apx_1 * apx_1 + apy_1 * apy_1 + apz_1 * apz_1)
+        idx_cp = jnp.argmin(neg_S @ A_T + ha2[None, :], axis=1)
+        neg_C0 = jnp.stack([-c0x_1, -c0y_1, -c0z_1], axis=1)
+        scores_3d = (neg_C0 @ A_T + ha2[None, :]).reshape(N_C0, 30, P_cc)
+        p_pc_1d = jnp.argmin(scores_3d, axis=2).reshape(N_C0 * 30)
+        s_pc = jnp.where(sc_ids != c_i_idx[:, None], jnp.min(scores_3d, axis=2), jnp.float32(1e9))
+        sc1 = jnp.argmin(s_pc, axis=1)
+        sc2 = jnp.argmin(jnp.where(sc_ids == sc1[:, None], jnp.float32(1e9), s_pc), axis=1)
+        p1 = p_pc_1d[row_sc_off + sc1]
+        p2 = p_pc_1d[row_sc_off + sc2]
+        return idx_cp, sc1, p1, sc2, p2, apx_1, apy_1, apz_1, c0x_1, c0y_1, c0z_1
+
+    P_c = P_cc // stride
+    M_c = 30 * P_c
+    S = neg_S.shape[0]
+    apx_c = apx_sc[:, ::stride].reshape(M_c)
+    apy_c = apy_sc[:, ::stride].reshape(M_c)
+    apz_c = apz_sc[:, ::stride].reshape(M_c)
+    Ac_T = jnp.stack([apx_c, apy_c, apz_c], axis=0)
+    ha2_c = jnp.float32(0.5) * (apx_c * apx_c + apy_c * apy_c + apz_c * apz_c)
+    half_w = stride - 1
+    offs = jnp.arange(-half_w, half_w + 1, dtype=jnp.int32)
+    W = offs.shape[0]
+
+    # cp: coarse (S, 30, P_c) -> Top-2 coils x W fine points
+    sc_cp = (neg_S @ Ac_T + ha2_c[None, :]).reshape(S, 30, P_c)
+    q_cp_pc = jnp.argmin(sc_cp, axis=-1)
+    d_cp_pc = jnp.min(sc_cp, axis=-1)
+    _, c_cp_top2 = jax.lax.top_k(-d_cp_pc, 2)
+    q_cp_top2 = jnp.take_along_axis(q_cp_pc, c_cp_top2, axis=-1)
+    cp_coils = jnp.repeat(c_cp_top2, W, axis=1)
+    cp_qs = (((q_cp_top2 * stride)[:, :, None] + offs[None, None, :]) % P_cc).reshape(S, 2 * W)
+    cx_f, cy_f, cz_f = apx_sc[cp_coils, cp_qs], apy_sc[cp_coils, cp_qs], apz_sc[cp_coils, cp_qs]
+    d2_cp = (cx_f + neg_S[:, 0:1]) ** 2 + (cy_f + neg_S[:, 1:2]) ** 2 + (cz_f + neg_S[:, 2:3]) ** 2
+    best_cp = jnp.argmin(d2_cp, axis=1)
+    idx_cp = (
+        jnp.take_along_axis(cp_coils, best_cp[:, None], axis=1)[:, 0] * P_cc
+        + jnp.take_along_axis(cp_qs, best_cp[:, None], axis=1)[:, 0]
+    )
+
+    # cc: Top-2 distinct non-self coils + local W fine refinement per coil
+    neg_C0 = jnp.stack([-c0x_1, -c0y_1, -c0z_1], axis=1)
+    sc_cc = (neg_C0 @ Ac_T + ha2_c[None, :]).reshape(N_C0, 30, P_c)
+    q_cc_pc = jnp.argmin(sc_cc, axis=-1)
+    s_pc = jnp.where(sc_ids != c_i_idx[:, None], jnp.min(sc_cc, axis=-1), jnp.float32(1e9))
+    sc1 = jnp.argmin(s_pc, axis=1)
+    sc2 = jnp.argmin(jnp.where(sc_ids == sc1[:, None], jnp.float32(1e9), s_pc), axis=1)
+    q_cc_1d = q_cc_pc.reshape(N_C0 * 30)
+    q1_c = q_cc_1d[row_sc_off + sc1]
+    q2_c = q_cc_1d[row_sc_off + sc2]
+
+    def _refine_coil(sc_j, q_c):
+        qs = (q_c[:, None] * stride + offs[None, :]) % P_cc
+        ax_f = apx_sc[sc_j[:, None], qs]
+        ay_f = apy_sc[sc_j[:, None], qs]
+        az_f = apz_sc[sc_j[:, None], qs]
+        d2 = (ax_f - c0x_1[:, None]) ** 2 + (ay_f - c0y_1[:, None]) ** 2 + (az_f - c0z_1[:, None]) ** 2
+        best = jnp.argmin(d2, axis=1)
+        return jnp.take_along_axis(qs, best[:, None], axis=1)[:, 0]
+
+    p1 = _refine_coil(sc1, q1_c)
+    p2 = _refine_coil(sc2, q2_c)
+    return idx_cp, sc1, p1, sc2, p2, apx_1, apy_1, apz_1, c0x_1, c0y_1, c0z_1
+
+
+def _closest_cp_cc_top1_c2f(cc0x, cc0y, cc0z, neg_S, P_cc, c_i_idx, sc_ids, half_s2, stride=4):
+    """Fast 2-stage Top-2-coil c2f nearest-neighbor search for eval_cc_cp (bidir cp + Top-1 cc)."""
+    N_C0 = 5 * P_cc
+    M_cc = 30 * P_cc
+    S = neg_S.shape[0]
+    apx, apy, apz = _sym_coords(cc0x, cc0y, cc0z)
+    apx_sc, apy_sc, apz_sc = apx.reshape(30, P_cc), apy.reshape(30, P_cc), apz.reshape(30, P_cc)
+    apx_1, apy_1, apz_1 = apx_sc.reshape(M_cc), apy_sc.reshape(M_cc), apz_sc.reshape(M_cc)
+    c0x_1, c0y_1, c0z_1 = cc0x.reshape(N_C0), cc0y.reshape(N_C0), cc0z.reshape(N_C0)
+
+    P_c = P_cc // stride
+    M_c = 30 * P_c
+    apx_c = apx_sc[:, ::stride].reshape(M_c)
+    apy_c = apy_sc[:, ::stride].reshape(M_c)
+    apz_c = apz_sc[:, ::stride].reshape(M_c)
+    Ac_T = jnp.stack([apx_c, apy_c, apz_c], axis=0)
+    ha2_c = jnp.float32(0.5) * (apx_c * apx_c + apy_c * apy_c + apz_c * apz_c)
+    half_w = stride - 1
+    offs = jnp.arange(-half_w, half_w + 1, dtype=jnp.int32)
+    W = offs.shape[0]
+
+    # cp s->c
+    sc_cp = (neg_S @ Ac_T + ha2_c[None, :]).reshape(S, 30, P_c)
+    q_cp_pc = jnp.argmin(sc_cp, axis=-1)
+    d_cp_pc = jnp.min(sc_cp, axis=-1)
+    _, c_cp_top2 = jax.lax.top_k(-d_cp_pc, 2)
+    q_cp_top2 = jnp.take_along_axis(q_cp_pc, c_cp_top2, axis=-1)
+    cp_coils = jnp.repeat(c_cp_top2, W, axis=1)
+    cp_qs = (((q_cp_top2 * stride)[:, :, None] + offs[None, None, :]) % P_cc).reshape(S, 2 * W)
+    cx_f, cy_f, cz_f = apx_sc[cp_coils, cp_qs], apy_sc[cp_coils, cp_qs], apz_sc[cp_coils, cp_qs]
+    d2_cp = (cx_f + neg_S[:, 0:1]) ** 2 + (cy_f + neg_S[:, 1:2]) ** 2 + (cz_f + neg_S[:, 2:3]) ** 2
+    best_cp = jnp.argmin(d2_cp, axis=1)
+    idx_cp = (
+        jnp.take_along_axis(cp_coils, best_cp[:, None], axis=1)[:, 0] * P_cc
+        + jnp.take_along_axis(cp_qs, best_cp[:, None], axis=1)[:, 0]
+    )
+
+    # cp c->s
+    C0_T = jnp.stack([c0x_1, c0y_1, c0z_1], axis=0)
+    idx_s_for_c = jnp.argmin(neg_S @ C0_T + half_s2[:, None], axis=0)
+
+    # cc: Top-2 distinct non-self coils x W fine points
+    neg_C0 = jnp.stack([-c0x_1, -c0y_1, -c0z_1], axis=1)
+    sc_cc = (neg_C0 @ Ac_T + ha2_c[None, :]).reshape(N_C0, 30, P_c)
+    q_cc_pc = jnp.argmin(sc_cc, axis=-1)
+    d_cc_pc = jnp.where(sc_ids != c_i_idx[:, None], jnp.min(sc_cc, axis=-1), jnp.float32(1e9))
+    _, c_cc_top2 = jax.lax.top_k(-d_cc_pc, 2)
+    q_cc_top2 = jnp.take_along_axis(q_cc_pc, c_cc_top2, axis=-1)
+    cc_coils = jnp.repeat(c_cc_top2, W, axis=1)
+    cc_qs = (((q_cc_top2 * stride)[:, :, None] + offs[None, None, :]) % P_cc).reshape(N_C0, 2 * W)
+    ax_f, ay_f, az_f = apx_sc[cc_coils, cc_qs], apy_sc[cc_coils, cc_qs], apz_sc[cc_coils, cc_qs]
+    d2_cc = (ax_f - c0x_1[:, None]) ** 2 + (ay_f - c0y_1[:, None]) ** 2 + (az_f - c0z_1[:, None]) ** 2
+    d2_cc = jnp.where(cc_coils != c_i_idx[:, None], d2_cc, jnp.float32(1e9))
+    best_cc = jnp.argmin(d2_cc, axis=1)
+    idx_j = (
+        jnp.take_along_axis(cc_coils, best_cc[:, None], axis=1)[:, 0] * P_cc
+        + jnp.take_along_axis(cc_qs, best_cc[:, None], axis=1)[:, 0]
+    )
+    return idx_cp, idx_j, apx_1, apy_1, apz_1, c0x_1, c0y_1, c0z_1, idx_s_for_c
+
+
+def make_metrics_checker(P_bs, P_cc, P_cv, c2f_stride=4):
+    """Exact full-resolution metrics evaluator (DESC-aligned primal+dual BS, bidir cp, midpoint cc, dense cv + cusp)."""
     bases_bs = base.precompute_bases(5, 9, n_modes=15, n_pts=P_bs, n_th=4, n_ze=4, nfp=3)
     bases_cc = base.precompute_bases(5, 9, n_modes=15, n_pts=P_cc, n_th=4, n_ze=4, nfp=3)
     bases_cv = base.precompute_bases(5, 9, n_modes=15, n_pts=P_cv, n_th=4, n_ze=4, nfp=3)
     B_bs = jnp.asarray(bases_bs[0], jnp.float32)
-    dB_bs = jnp.asarray(bases_bs[1], jnp.float32)
-    dt_bs = jnp.float32(2.0 * np.pi / P_bs)
-    dB_bs_dt = dB_bs * dt_bs
+    dB_bs_dt = jnp.asarray(bases_bs[1], jnp.float32) * jnp.float32(2.0 * np.pi / P_bs)
+    B_cc = jnp.asarray(bases_cc[0], jnp.float32)
+    dB_cv, d2B_cv = jnp.asarray(bases_cv[1], jnp.float32), jnp.asarray(bases_cv[2], jnp.float32)
+    N_C0 = 5 * P_cc
+    c_i_idx = jnp.repeat(jnp.arange(5, dtype=jnp.int32), P_cc)
+    sc_ids = jnp.arange(30, dtype=jnp.int32)[None, :]
+    nxt_p = (jnp.arange(P_cc, dtype=jnp.int32) + 1) % P_cc
+
+    def eval_cc_cp(xv, mr_unit, surf_geom):
+        (
+            _, _, _, sx1, sy1, sz1, _, _, _, neg_S,
+            ethx, ethy, ethz, ezex, ezey, ezez,
+            dtx, dty, dtz, dzx, dzy, dzz, dth_max, dze_max, _,
+        ) = surf_geom
+        cm = xv[:225].reshape(5, 3, 15)
+        cc0x, cc0y, cc0z = cm[:, 0, :] @ B_cc, cm[:, 1, :] @ B_cc, cm[:, 2, :] @ B_cc
+        half_s2 = jnp.float32(0.5) * (sx1 * sx1 + sy1 * sy1 + sz1 * sz1)
+        idx_cp, idx_j, apx_1, apy_1, apz_1, c0x_1, c0y_1, c0z_1, idx_sc = _closest_cp_cc_top1_c2f(
+            cc0x, cc0y, cc0z, neg_S, P_cc, c_i_idx, sc_ids, half_s2, stride=c2f_stride
+        )
+        cpx_v, cpy_v, cpz_v = apx_1[idx_cp], apy_1[idx_cp], apz_1[idx_cp]
+        spx_v, spy_v, spz_v = _surf_cell_proj(
+            sx1, sy1, sz1, ethx, ethy, ethz, ezex, ezey, ezez,
+            dtx, dty, dtz, dzx, dzy, dzz, dth_max, dze_max, cpx_v, cpy_v, cpz_v
+        )
+        d2_cp_s2c = jnp.min((spx_v - cpx_v) ** 2 + (spy_v - cpy_v) ** 2 + (spz_v - cpz_v) ** 2)
+        spx_c, spy_c, spz_c = _surf_cell_proj(
+            sx1[idx_sc], sy1[idx_sc], sz1[idx_sc],
+            ethx[idx_sc], ethy[idx_sc], ethz[idx_sc],
+            ezex[idx_sc], ezey[idx_sc], ezez[idx_sc],
+            dtx[idx_sc], dty[idx_sc], dtz[idx_sc],
+            dzx[idx_sc], dzy[idx_sc], dzz[idx_sc],
+            dth_max, dze_max, c0x_1, c0y_1, c0z_1,
+        )
+        d2_cp_c2s = jnp.min((spx_c - c0x_1) ** 2 + (spy_c - c0y_1) ** 2 + (spz_c - c0z_1) ** 2)
+        min_cp = jnp.sqrt(jnp.minimum(d2_cp_s2c, d2_cp_c2s) + jnp.float32(1e-8)) / mr_unit
+
+        # Vertex + edge-midpoint bidirectional segment projection (effective resolution 2*P_cc = 448 > DESC 401!)
+        p_j = idx_j % P_cc
+        base_j = idx_j - p_j
+        dx_cc, dy_cc, dz_cc, _, _ = _seg_proj_bidir_1d(c0x_1, c0y_1, c0z_1, apx_1, apy_1, apz_1, base_j, p_j, P_cc)
+        d2_vert = dx_cc * dx_cc + dy_cc * dy_cc + dz_cc * dz_cc
+
+        mid_x = (jnp.float32(0.5) * (cc0x + cc0x[:, nxt_p])).reshape(N_C0)
+        mid_y = (jnp.float32(0.5) * (cc0y + cc0y[:, nxt_p])).reshape(N_C0)
+        mid_z = (jnp.float32(0.5) * (cc0z + cc0z[:, nxt_p])).reshape(N_C0)
+        dx_m1, dy_m1, dz_m1, _, _ = _seg_proj_bidir_1d(mid_x, mid_y, mid_z, apx_1, apy_1, apz_1, base_j, p_j, P_cc)
+        d2_m1 = dx_m1 * dx_m1 + dy_m1 * dy_m1 + dz_m1 * dz_m1
+        idx_j_n = idx_j.reshape(5, P_cc)[:, nxt_p].reshape(N_C0)
+        p_jn = idx_j_n % P_cc
+        base_jn = idx_j_n - p_jn
+        dx_m2, dy_m2, dz_m2, _, _ = _seg_proj_bidir_1d(mid_x, mid_y, mid_z, apx_1, apy_1, apz_1, base_jn, p_jn, P_cc)
+        d2_m2 = dx_m2 * dx_m2 + dy_m2 * dy_m2 + dz_m2 * dz_m2
+        min_cc = jnp.sqrt(jnp.min(jnp.minimum(d2_vert, jnp.minimum(d2_m1, d2_m2))) + jnp.float32(1e-8)) / mr_unit
+        return min_cc, min_cp
+
+    def eval_metrics(xv, mr_unit, surf_geom, surf_dual=None):
+        cm = xv[:225].reshape(5, 3, 15)
+        ci = xv[225:] * jnp.float32(1e5)
+        min_cc, min_cp = eval_cc_cp(xv, mr_unit, surf_geom)
+
+        _, _, _, _, _, _, all_I, P_mat, p2, Q = _biotsavart_prep_fix(cm, ci, B_bs, dB_bs_dt, P_bs)
+        fe_p, *_ = _biotsavart_eval_surf(P_mat, p2, all_I, Q, surf_geom)
+        max_fe = jnp.max(jnp.abs(fe_p))
+        if surf_dual is not None:
+            fe_d, *_ = _biotsavart_eval_surf(P_mat, p2, all_I, Q, surf_dual)
+            max_fe = jnp.maximum(max_fe, jnp.max(jnp.abs(fe_d)))
+
+        dcx, dcy, dcz = cm[:, 0, :] @ dB_cv, cm[:, 1, :] @ dB_cv, cm[:, 2, :] @ dB_cv
+        d2x, d2y, d2z = cm[:, 0, :] @ d2B_cv, cm[:, 1, :] @ d2B_cv, cm[:, 2, :] @ d2B_cv
+        cxx, cxy, cxz = dcy * d2z - dcz * d2y, dcz * d2x - dcx * d2z, dcx * d2y - dcy * d2x
+        spd2 = dcx * dcx + dcy * dcy + dcz * dcz + jnp.float32(1e-10)
+        spd = jnp.sqrt(spd2)
+        max_cv = jnp.max(jnp.sqrt(cxx * cxx + cxy * cxy + cxz * cxz + jnp.float32(1e-12)) / (spd2 * spd)) * mr_unit
+        mean_spd = jnp.mean(spd, axis=-1, keepdims=True) + jnp.float32(1e-6)
+        min_spd_rat = jnp.min(spd / mean_spd)
+        return min_cc, min_cp, max_cv, max_fe, min_spd_rat
+
+    return eval_metrics, eval_cc_cp
+
+
+def metrics_to_viol4(min_cc, min_cp, max_cv, max_fe, min_spd_rat, reqs):
+    cc_eff, cp_eff = _effective_geom_reqs(reqs)
+    cusp_viol = jax.nn.relu(jnp.float32(0.18) - min_spd_rat) * jnp.float32(5.0)
+    v_cv = jnp.maximum(jnp.maximum(0.0, max_cv - reqs[2] * jnp.float32(0.90)) / reqs[2], cusp_viol)
+    return jnp.array([
+        jnp.maximum(0.0, max_fe - reqs[3] * jnp.float32(0.84)) / reqs[3],
+        jnp.maximum(0.0, cc_eff * jnp.float32(1.06) - min_cc) / cc_eff,
+        jnp.maximum(0.0, cp_eff * jnp.float32(1.06) - min_cp) / cp_eff,
+        v_cv,
+    ])
+
+
+def metrics_ok_x0(min_cc, min_cp, max_cv, max_fe, min_spd_rat, reqs):
+    cc_eff, cp_eff = _effective_geom_reqs(reqs)
+    return (
+        (min_cc >= cc_eff * jnp.float32(1.02))
+        & (min_cp >= cp_eff * jnp.float32(1.02))
+        & (max_cv <= reqs[2] * jnp.float32(0.97))
+        & (max_fe <= reqs[3] * jnp.float32(0.91))
+        & (min_spd_rat >= jnp.float32(0.20))
+    )
+
+
+def make_stage_components(
+    n_th, n_ze, P_bs, P_cc, P_cv,
+    spec_mult=1.0, spec_al=0.005, ok_margins=(0.91, 0.95, 1.03, 1.03),
+    c2f_stride=4, use_dual_fe=False, fe_homotopy_al=1.0,
+):
+    """Active-row compressed Jacobian assembler and lightweight trial evaluator for a fixed-shape stage."""
+    assert P_cv % P_ARC == 0, f"P_cv={P_cv} must be divisible by P_ARC={P_ARC}"
+    arc_stride = P_cv // P_ARC
+    bases_bs = base.precompute_bases(5, 9, n_modes=15, n_pts=P_bs, n_th=4, n_ze=4, nfp=3)
+    bases_cc = base.precompute_bases(5, 9, n_modes=15, n_pts=P_cc, n_th=4, n_ze=4, nfp=3)
+    bases_cv = base.precompute_bases(5, 9, n_modes=15, n_pts=P_cv, n_th=4, n_ze=4, nfp=3)
+    B_bs = jnp.asarray(bases_bs[0], jnp.float32)
+    dB_bs_dt = jnp.asarray(bases_bs[1], jnp.float32) * jnp.float32(2.0 * np.pi / P_bs)
     B_bs_T = B_bs.T
     dB_bs_dt_T = dB_bs_dt.T
     B_cc = jnp.asarray(bases_cc[0], jnp.float32)
+    B_cc_T = B_cc.T
     dB_cv, d2B_cv = jnp.asarray(bases_cv[1], jnp.float32), jnp.asarray(bases_cv[2], jnp.float32)
     dB_cv_T, d2B_cv_T = dB_cv.T, d2B_cv.T
+    dB_arc_T = dB_cv[:, ::arc_stride].T  # (P_ARC, 15)
 
-    S = n_th * n_ze
-    N_cc = 5 * P_cc
+    N_S = n_th * n_ze
+    N_C0 = 5 * P_cc
+    MAX_N_C0 = 5 * MAX_P_CC
     K_bs = 5 * P_bs
-    M_bs = 30 * P_bs
-    sr = spec_r * jnp.float32(spec_mult)
-    sr2 = sr * sr
+    c_i_idx = jnp.repeat(jnp.arange(5, dtype=jnp.int32), P_cc)
+    p_i_idx = jnp.tile(jnp.arange(P_cc, dtype=jnp.int32), 5)
+    sc_ids = jnp.arange(30, dtype=jnp.int32)[None, :]
+    row_sc_off = jnp.arange(N_C0, dtype=jnp.int32) * 30
+
+    spec_nom_m = (jnp.float32(0.002 * spec_mult) * (_ns ** 2)).astype(jnp.float32)
+    spec_al_m = (jnp.float32(spec_al) * _m_wt).astype(jnp.float32)
+    s_fe_dual = jnp.float32(1.0 / np.sqrt(2.0)) if use_dual_fe else jnp.float32(1.0)
+    s_fe_al = jnp.float32((N_S / 256.0) ** (-0.50))
+    s_cp_al = jnp.float32((N_S / 256.0) ** (-0.45))
+    s_cc_al = jnp.float32((P_cc / 64.0) ** (-0.50))
+    cv_norm = jnp.float32(np.sqrt(160.0 / P_cv)) if P_cv > 160 else jnp.float32(1.0)
+    arc_scale = jnp.float32(np.sqrt(min(float(P_cv), 160.0) / float(P_ARC)))
     fe_m, cv_m, cc_m, cp_m = [jnp.float32(m) for m in ok_margins]
+    fe_hom_f = jnp.float32(fe_homotopy_al)
 
-    use_stride_arc = (P_cv % P_ARC) == 0
-    arc_stride = P_cv // P_ARC if use_stride_arc else 0
-    dB_arc_T = dB_cv[:, ::arc_stride].T if use_stride_arc else _dB_arc_base.T
-    arc_w = jnp.float32(np.sqrt(float(P_cv) / float(P_ARC)))
-    r_arc_coef = jnp.float32(0.3) * arc_w
-    j_arc_coef = jnp.float32(1.5) * arc_w
+    def _stage_params(w, mu, reqs, mr_unit, use_al, thr_base, use_hom):
+        al_b = use_al > jnp.float32(0.5)
+        hom_b = use_hom > jnp.float32(0.5)
+        cc_eff, cp_eff = _effective_geom_reqs(reqs)
+        req_cc = cc_eff * mr_unit
+        req_cp = cp_eff * mr_unit
+        req_cv = jnp.maximum(reqs[2], jnp.float32(1e-3)) / mr_unit
+        req_fe_raw = jnp.maximum(reqs[3], jnp.float32(1e-3))
+        req_fe = req_fe_raw * jnp.where(hom_b, fe_hom_f, jnp.float32(1.0))
 
-    def assemble(x0, w0, surf, reqs):
-        sx, sy, sz, nx, ny, nz, neg_S, neg2_S, s2, mr_unit = surf
-        req_cc = jnp.maximum(reqs[0], 1e-3) * mr_unit
-        req_cp = jnp.maximum(reqs[1], 1e-3) * mr_unit
-        req_cv = jnp.maximum(reqs[2], 1e-3) / mr_unit
-        req_fe = jnp.maximum(reqs[3], 1e-3)
+        s_fe = jnp.where(al_b, s_fe_al, jnp.float32(1.0)) * s_fe_dual
+        s_cp = jnp.where(al_b, s_cp_al, jnp.float32(1.0))
+        s_cc = jnp.where(al_b, s_cc_al, jnp.float32(1.0))
+        sc2_w = jnp.where(al_b, jnp.float32(1.0), jnp.float32(0.5))
 
-        cm = x0[:225].reshape(5, 3, 15)
-        ci = x0[225:] * 1e5
+        fe_thr = jnp.where(al_b, thr_base[0] - mu[0], jnp.float32(0.60))
+        cc_thr = jnp.where(al_b, thr_base[1] + mu[1], jnp.float32(1.10))
+        cp_thr = jnp.where(al_b, thr_base[2] + mu[2], jnp.float32(1.10))
+        cv_thr = jnp.where(al_b, thr_base[3] - mu[3], jnp.float32(0.88))
+        return al_b, req_cc, req_cp, req_cv, req_fe, s_fe, s_cp, s_cc, sc2_w, fe_thr, cc_thr, cp_thr, cv_thr
 
-        ccx, ccy, ccz = cm[:, 0, :] @ B_cc, cm[:, 1, :] @ B_cc, cm[:, 2, :] @ B_cc
-        idx_cp, idx_cc1, apx30, apy30, apz30, apx1, apy1, apz1 = _closest_cp_cc_c2f(
-            ccx, ccy, ccz, neg_S, P_cc, stride=c2f_stride
+    def assemble(x0, w, mu, reqs, mr_unit, surf_geom, surf_dual, use_al, thr_base, use_hom):
+        (
+            _, _, _, sx1, sy1, sz1, nx, ny, nz, neg_S,
+            ethx, ethy, ethz, ezex, ezey, ezez,
+            dtx, dty, dtz, dzx, dzy, dzz, dth_max, dze_max, _,
+        ) = surf_geom
+        al_b, req_cc, req_cp, req_cv, req_fe, s_fe, s_cp, s_cc, sc2_w, fe_thr, cc_thr, cp_thr, cv_thr = _stage_params(
+            w, mu, reqs, mr_unit, use_al, thr_base, use_hom
         )
+        cm = x0[:225].reshape(5, 3, 15)
+        ci = x0[225:] * jnp.float32(1e5)
 
-        # ---- 1. Exact full-grid Biot-Savart forward + Top-K_FE active-row SO(3) J_fe_w ----
-        c0x, c0y, c0z = cm[:, 0, :] @ B_bs, cm[:, 1, :] @ B_bs, cm[:, 2, :] @ B_bs
-        dc0x, dc0y, dc0z = cm[:, 0, :] @ dB_bs_dt, cm[:, 1, :] @ dB_bs_dt, cm[:, 2, :] @ dB_bs_dt
-        px, py, pz = _sym_coords(c0x, c0y, c0z)
-        dlx, dly, dlz = _sym_coords(dc0x, dc0y, dc0z)
-        pxf, pyf, pzf = px.reshape(M_bs), py.reshape(M_bs), pz.reshape(M_bs)
-        dlxf, dlyf, dlzf = dlx.reshape(M_bs), dly.reshape(M_bs), dlz.reshape(M_bs)
-        all_I = jnp.repeat((s_sym[:, None] * ci[None, :]).reshape(30), P_bs)[None, :]
-
-        P_mat = jnp.stack([pxf, pyf, pzf], axis=0)
-        p2 = (pxf * pxf + pyf * pyf + pzf * pzf)[None, :]
-        d2 = jnp.maximum(s2 + p2 + neg2_S @ P_mat, 1e-8)
-        r_inv = jax.lax.rsqrt(d2)
-        ww = all_I * (r_inv * r_inv * r_inv)
-
-        Q = jnp.stack([
-            dlxf, dlyf, dlzf,
-            dlyf * pzf - dlzf * pyf,
-            dlzf * pxf - dlxf * pzf,
-            dlxf * pyf - dlyf * pxf,
-        ], axis=1)
-        UV = ww @ Q
-        Bx = (sz[:, 0] * UV[:, 1] - sy[:, 0] * UV[:, 2] - UV[:, 3])[:, None]
-        By = (sx[:, 0] * UV[:, 2] - sz[:, 0] * UV[:, 0] - UV[:, 4])[:, None]
-        Bz = (sy[:, 0] * UV[:, 0] - sx[:, 0] * UV[:, 1] - UV[:, 5])[:, None]
-        B2 = Bx * Bx + By * By + Bz * Bz + 1e-8
-        inv_B = jax.lax.rsqrt(B2)
-        Bn = Bx * nx + By * ny + Bz * nz
-        fe = (Bn * inv_B)[:, 0]
+        # ---- 1. Exact BLAS-3 SGEMM Biot-Savart forward + 3-tier active-row SO(3) J_fe_w ----
+        c0x, c0y, c0z, dc0x, dc0y, dc0z, all_I, P_mat, p2, Q = _biotsavart_prep_fix(cm, ci, B_bs, dB_bs_dt, P_bs)
+        fe_p, Bx_p, By_p, Bz_p, B2_p, invB_p, Bn_p = _biotsavart_eval_surf(P_mat, p2, all_I, Q, surf_geom)
+        if use_dual_fe:
+            fe_d, Bx_d, By_d, Bz_d, B2_d, invB_d, Bn_d = _biotsavart_eval_surf(P_mat, p2, all_I, Q, surf_dual)
+            fe = jnp.concatenate([fe_p, fe_d], axis=0)
+            Bx = jnp.concatenate([Bx_p, Bx_d], axis=0)
+            By = jnp.concatenate([By_p, By_d], axis=0)
+            Bz = jnp.concatenate([Bz_p, Bz_d], axis=0)
+            B2 = jnp.concatenate([B2_p, B2_d], axis=0)
+            invB = jnp.concatenate([invB_p, invB_d], axis=0)
+            Bn = jnp.concatenate([Bn_p, Bn_d], axis=0)
+            sx_fe = jnp.concatenate([sx1, surf_dual[3]], axis=0)
+            sy_fe = jnp.concatenate([sy1, surf_dual[4]], axis=0)
+            sz_fe = jnp.concatenate([sz1, surf_dual[5]], axis=0)
+            nx_fe = jnp.concatenate([nx, surf_dual[6]], axis=0)
+            ny_fe = jnp.concatenate([ny, surf_dual[7]], axis=0)
+            nz_fe = jnp.concatenate([nz, surf_dual[8]], axis=0)
+        else:
+            fe, Bx, By, Bz, B2, invB, Bn = fe_p, Bx_p, By_p, Bz_p, B2_p, invB_p, Bn_p
+            sx_fe, sy_fe, sz_fe, nx_fe, ny_fe, nz_fe = sx1, sy1, sz1, nx, ny, nz
 
         abs_fe = jnp.abs(fe)
-        r_fe = 0.02 * (fe / req_fe) + w0[0] * jnp.sign(fe) * jax.nn.relu((abs_fe - req_fe * 0.65) / req_fe)
-        dr_dfe = 0.02 / req_fe + w0[0] * jnp.where(abs_fe > req_fe * 0.65, 1.0 / req_fe, 0.0)
+        w_fe = w[0] * s_fe
+        fe_base = jnp.float32(0.02) * s_fe
+        r_fe = fe_base * (fe / req_fe) + w_fe * jnp.sign(fe) * jax.nn.relu((abs_fe - req_fe * fe_thr) / req_fe)
+        dr_dfe = (fe_base + jnp.where(abs_fe > req_fe * fe_thr, w_fe, jnp.float32(0.0))) / req_fe
+        n_act_fe = jnp.sum((abs_fe > req_fe * fe_thr).astype(jnp.int32))
+
+        _, sel_fe = jax.lax.top_k(abs_fe, K_FE)
         c0xf, c0yf, c0zf = c0x.reshape(1, K_bs), c0y.reshape(1, K_bs), c0z.reshape(1, K_bs)
         dc0xf, dc0yf, dc0zf = dc0x.reshape(1, K_bs), dc0y.reshape(1, K_bs), dc0z.reshape(1, K_bs)
 
-        if S == K_FE:
-            # Exact fit (s16 with S=256 == K_FE): 100% of rows directly without TopK or gather
-            J_fe_w = _so3_fe_jac_rows(
-                sx, sy, sz, nx, ny, nz, Bx, By, Bz, B2, inv_B, Bn,
-                r_inv, all_I, Q, c0xf, c0yf, c0zf, dc0xf, dc0yf, dc0zf,
-                B_bs_T, dB_bs_dt_T, P_bs, dr_scale=dr_dfe[:, None],
+        def _fe_jac_tier(R):
+            sel_r = sel_fe[:R]
+            J_r = _so3_fe_jac_rows(
+                sx_fe[sel_r, None], sy_fe[sel_r, None], sz_fe[sel_r, None],
+                nx_fe[sel_r, None], ny_fe[sel_r, None], nz_fe[sel_r, None],
+                Bx[sel_r, None], By[sel_r, None], Bz[sel_r, None],
+                B2[sel_r, None], invB[sel_r, None], Bn[sel_r, None],
+                P_mat, p2, all_I, Q, c0xf, c0yf, c0zf, dc0xf, dc0yf, dc0zf,
+                B_bs_T, dB_bs_dt_T, P_bs, dr_scale=dr_dfe[sel_r, None],
             )
-            JTJ_fe = J_fe_w.T @ J_fe_w
-            g_fe = J_fe_w.T @ r_fe
-            sel_fe = jnp.arange(K_FE, dtype=jnp.int32)
-        else:
-            # Top-K_FE working-set active-row Jacobian: exact whenever n_act_fe <= K_FE,
-            # and focuses 100% of curvature on the K_FE worst field-error peaks otherwise!
-            _, sel_fe = jax.lax.top_k(abs_fe, K_FE)
-            J_fe_w = _so3_fe_jac_rows(
-                sx[sel_fe], sy[sel_fe], sz[sel_fe], nx[sel_fe], ny[sel_fe], nz[sel_fe],
-                Bx[sel_fe], By[sel_fe], Bz[sel_fe], B2[sel_fe], inv_B[sel_fe], Bn[sel_fe],
-                r_inv[sel_fe], all_I, Q, c0xf, c0yf, c0zf, dc0xf, dc0yf, dc0zf,
-                B_bs_T, dB_bs_dt_T, P_bs, dr_scale=dr_dfe[sel_fe][:, None],
-            )
-            JTJ_fe = J_fe_w.T @ J_fe_w
-            g_fe = J_fe_w.T @ r_fe[sel_fe]
+            JTJ_r = J_r.T @ J_r
+            g_r = J_r.T @ r_fe[sel_r]
+            J_pad = jnp.pad(J_r, ((0, K_FE - R), (0, 0))) if R < K_FE else J_r
+            return JTJ_r, g_r, J_pad
 
-        # ---- 2. Curvature (exact packed K_CV per coil) + Nyquist P_ARC arclength ----
+        JTJ_fe, g_fe, J_fe_w = jax.lax.cond(
+            n_act_fe == 0,
+            lambda _: _fe_jac_tier(K_FE_ZERO),
+            lambda _: jax.lax.cond(
+                n_act_fe <= K_FE_MID,
+                lambda __: _fe_jac_tier(K_FE_MID),
+                lambda __: _fe_jac_tier(K_FE),
+                None,
+            ),
+            None,
+        )
+
+        # ---- 2. Curvature (exact packed K_CV per coil) + Nyquist P_ARC arclength + universal anti-cusp ----
         dcx, dcy, dcz = cm[:, 0, :] @ dB_cv, cm[:, 1, :] @ dB_cv, cm[:, 2, :] @ dB_cv
         d2cx, d2cy, d2cz = cm[:, 0, :] @ d2B_cv, cm[:, 1, :] @ d2B_cv, cm[:, 2, :] @ d2B_cv
-        spd2 = dcx * dcx + dcy * dcy + dcz * dcz + 1e-8
+        spd2 = dcx * dcx + dcy * dcy + dcz * dcz + jnp.float32(1e-10)
         spd = jnp.sqrt(spd2)
         crx_cv, cry_cv, crz_cv = dcy * d2cz - dcz * d2cy, dcz * d2cx - dcx * d2cz, dcx * d2cy - dcy * d2cx
-        cr_norm = jnp.sqrt(crx_cv * crx_cv + cry_cv * cry_cv + crz_cv * crz_cv + 1e-10)
+        cr_norm = jnp.sqrt(crx_cv * crx_cv + cry_cv * cry_cv + crz_cv * crz_cv + jnp.float32(1e-12))
         curv = cr_norm / (spd * spd2)
-        r_cv = w0[3] * jax.nn.relu((curv - req_cv * cv_margin) / req_cv)
+        w_cv_s = w[3] * cv_norm
+        r_cv = w_cv_s * jax.nn.relu((curv - req_cv * cv_thr) / req_cv)
 
-        if use_stride_arc:
-            dcx_a, dcy_a, dcz_a = dcx[:, ::arc_stride], dcy[:, ::arc_stride], dcz[:, ::arc_stride]
-            spd_a = spd[:, ::arc_stride]
-        else:
-            dcx_a, dcy_a, dcz_a = cm[:, 0, :] @ _dB_arc_base, cm[:, 1, :] @ _dB_arc_base, cm[:, 2, :] @ _dB_arc_base
-            spd_a = jnp.sqrt(dcx_a * dcx_a + dcy_a * dcy_a + dcz_a * dcz_a + 1e-8)
-        mean_spd_a = jnp.mean(spd_a, axis=-1, keepdims=True) + 1e-6
-        r_arc = r_arc_coef * (spd_a - mean_spd_a) / mean_spd_a
-        arc_c = j_arc_coef / (mean_spd_a * spd_a)
+        dcx_a, dcy_a, dcz_a = dcx[:, ::arc_stride], dcy[:, ::arc_stride], dcz[:, ::arc_stride]
+        spd_a = spd[:, ::arc_stride]
+        mean_spd_a = jnp.mean(spd_a, axis=-1, keepdims=True) + jnp.float32(1e-6)
+        spd_ratio_a = spd_a / mean_spd_a
+        arc_base = jnp.where(al_b, jnp.float32(0.55), jnp.float32(1.25))
+        cusp_pen_a = jax.nn.relu(jnp.float32(0.18) - spd_ratio_a)
+        r_arc = (arc_base * arc_scale) * (spd_ratio_a - jnp.float32(1.0)) - (jnp.float32(2.0) * arc_scale) * cusp_pen_a
+        arc_slope = (arc_base + jnp.where(spd_ratio_a < jnp.float32(0.18), jnp.float32(2.0), jnp.float32(0.0))) * arc_scale
+        arc_c = arc_slope / (mean_spd_a * spd_a)
         J_arc_n = jnp.stack([
             (arc_c * dcx_a)[:, :, None] * dB_arc_T[None],
             (arc_c * dcy_a)[:, :, None] * dB_arc_T[None],
@@ -581,7 +758,7 @@ def make_stage_components(
         JTJ_arc_blocks = jnp.matmul(J_arc_n.transpose(0, 2, 1), J_arc_n)
         g_arc_cm = jnp.matmul(J_arc_n.transpose(0, 2, 1), r_arc[:, :, None]).reshape(225)
 
-        act_cv = curv > req_cv * cv_margin
+        act_cv = curv > req_cv * cv_thr
         max_act_cv = jnp.max(jnp.sum(act_cv.astype(jnp.int32), axis=-1))
 
         def _cv_zero(_):
@@ -590,13 +767,13 @@ def make_stage_components(
                 jnp.zeros((225,), jnp.float32),
                 jnp.zeros((5, K_CV, 45), jnp.float32),
                 jnp.zeros((5, K_CV), jnp.int32),
-                jnp.bool_(True),
+                jnp.float32(1.0),
             )
 
         def _cv_packed(_):
-            _, sel = jax.lax.top_k(curv - req_cv * cv_margin, K_CV)
+            _, sel = jax.lax.top_k(curv - req_cv * cv_thr, K_CV)
             curv_s = jnp.take_along_axis(curv, sel, axis=-1)
-            valid = (curv_s > req_cv * cv_margin).astype(jnp.float32)
+            valid = (curv_s > req_cv * cv_thr).astype(jnp.float32)
             crn_s = jnp.take_along_axis(cr_norm, sel, axis=-1)
             spd_s = jnp.take_along_axis(spd, sel, axis=-1)
             spd2_s = jnp.take_along_axis(spd2, sel, axis=-1)
@@ -611,11 +788,11 @@ def make_stage_components(
             crz_s = jnp.take_along_axis(crz_cv, sel, axis=-1)
             r_s = jnp.take_along_axis(r_cv, sel, axis=-1)
 
-            w_cv_act = (w0[3] / req_cv) * valid
+            w_cv_act = (w_cv_s / req_cv) * valid
             inv_s3 = w_cv_act / (crn_s * spd_s * spd2_s)
             vx, vy, vz = crx_s * inv_s3, cry_s * inv_s3, crz_s * inv_s3
             gd2x, gd2y, gd2z = vy * dcz_s - vz * dcy_s, vz * dcx_s - vx * dcz_s, vx * dcy_s - vy * dcx_s
-            coef_cv = 3.0 * w_cv_act * curv_s / spd2_s
+            coef_cv = jnp.float32(3.0) * w_cv_act * curv_s / spd2_s
             gdx_cv = (d2y_s * vz - d2z_s * vy) - coef_cv * dcx_s
             gdy_cv = (d2z_s * vx - d2x_s * vz) - coef_cv * dcy_s
             gdz_cv = (d2x_s * vy - d2y_s * vx) - coef_cv * dcz_s
@@ -628,14 +805,14 @@ def make_stage_components(
             ], axis=2).reshape(5, K_CV, 45)
             JTJ_cv = jnp.matmul(J_buf.transpose(0, 2, 1), J_buf)
             g_cv = jnp.matmul(J_buf.transpose(0, 2, 1), r_s[:, :, None]).reshape(225)
-            return JTJ_cv, g_cv, J_buf, sel, jnp.bool_(True)
+            return JTJ_cv, g_cv, J_buf, sel, jnp.float32(1.0)
 
         def _cv_full(_):
-            w_cv_act = jnp.where(act_cv, w0[3] / req_cv, 0.0)
+            w_cv_act = jnp.where(act_cv, w_cv_s / req_cv, jnp.float32(0.0))
             inv_s3 = w_cv_act / (cr_norm * spd * spd2)
             vx, vy, vz = crx_cv * inv_s3, cry_cv * inv_s3, crz_cv * inv_s3
             gd2x, gd2y, gd2z = vy * dcz - vz * dcy, vz * dcx - vx * dcz, vx * dcy - vy * dcx
-            coef_cv = 3.0 * w_cv_act * curv / spd2
+            coef_cv = jnp.float32(3.0) * w_cv_act * curv / spd2
             gdx_cv = (d2cy * vz - d2cz * vy) - coef_cv * dcx
             gdy_cv = (d2cz * vx - d2cx * vz) - coef_cv * dcy
             gdz_cv = (d2cx * vy - d2cy * vx) - coef_cv * dcz
@@ -649,21 +826,31 @@ def make_stage_components(
                 jnp.matmul(J_cv_n.transpose(0, 2, 1), r_cv[:, :, None]).reshape(225),
                 jnp.zeros((5, K_CV, 45), jnp.float32),
                 jnp.zeros((5, K_CV), jnp.int32),
-                jnp.bool_(False),
+                jnp.float32(0.0),
             )
 
-        JTJ_cv_only, g_cv_only, J_cv_buf, sel_cv, can_chord_cv = jax.lax.cond(
+        JTJ_cv_only, g_cv_only, J_cv_buf, sel_cv, can_cv = jax.lax.cond(
             max_act_cv == 0,
             _cv_zero,
             lambda _: jax.lax.cond(max_act_cv <= K_CV, _cv_packed, _cv_full, None),
             None,
         )
 
-        # ---- 3. Coil-to-plasma (exact packed K_CP rows) ----
-        dpx, dpy, dpz = sx[:, 0] - apx1[idx_cp], sy[:, 0] - apy1[idx_cp], sz[:, 0] - apz1[idx_cp]
-        d_cp = jnp.sqrt(dpx * dpx + dpy * dpy + dpz * dpz + 1e-8)
-        r_cp = w0[2] * jax.nn.relu((req_cp * 1.09 - d_cp) / req_cp)
-        act_cp = d_cp < req_cp * 1.09
+        # ---- 3. Top-2 c2f nearest-neighbor + continuous _surf_cell_proj cp (exact packed K_CP) ----
+        cc0x, cc0y, cc0z = cm[:, 0, :] @ B_cc, cm[:, 1, :] @ B_cc, cm[:, 2, :] @ B_cc
+        idx_cp, sc1, p1, sc2, p2, apx_1, apy_1, apz_1, c0x_1, c0y_1, c0z_1 = _closest_cp_cc_top2_c2f(
+            cc0x, cc0y, cc0z, neg_S, P_cc, c_i_idx, sc_ids, row_sc_off, stride=c2f_stride
+        )
+        cpx_n, cpy_n, cpz_n = apx_1[idx_cp], apy_1[idx_cp], apz_1[idx_cp]
+        spx, spy, spz = _surf_cell_proj(
+            sx1, sy1, sz1, ethx, ethy, ethz, ezex, ezey, ezez,
+            dtx, dty, dtz, dzx, dzy, dzz, dth_max, dze_max, cpx_n, cpy_n, cpz_n
+        )
+        dpx, dpy, dpz = spx - cpx_n, spy - cpy_n, spz - cpz_n
+        d_cp = jnp.sqrt(dpx * dpx + dpy * dpy + dpz * dpz + jnp.float32(1e-8))
+        w_cp = w[2] * s_cp
+        r_cp = w_cp * jax.nn.relu((req_cp * cp_thr - d_cp) / req_cp)
+        act_cp = d_cp < req_cp * cp_thr
         n_act_cp = jnp.sum(act_cp.astype(jnp.int32))
 
         def _cp_zero(_):
@@ -673,39 +860,43 @@ def make_stage_components(
                 jnp.zeros((K_CP, 45), jnp.float32),
                 jnp.zeros((5, K_CP), jnp.float32),
                 jnp.zeros((K_CP,), jnp.int32),
-                jnp.bool_(True),
+                jnp.float32(1.0),
             )
 
         def _cp_packed(_):
-            _, sel = jax.lax.top_k(req_cp * 1.09 - d_cp, K_CP)
+            _, sel = jax.lax.top_k(req_cp * cp_thr - d_cp, K_CP)
             idx_s = idx_cp[sel]
             d_s = d_cp[sel]
-            valid = (d_s < req_cp * 1.09).astype(jnp.float32)
-            cp_k, cp_j, cp_q = idx_s // (5 * P_cc), (idx_s // P_cc) % 5, idx_s % P_cc
-            gcp_s = (w0[2] / req_cp / d_s) * valid
+            valid = (d_s < req_cp * cp_thr).astype(jnp.float32)
+            cp_k = idx_s // N_C0
+            cp_j = (idx_s // P_cc) % 5
+            cp_q = idx_s % P_cc
+            gcp_s = (w_cp / req_cp / d_s) * valid
             gcpx, gcpy, gcpz = gcp_s * dpx[sel], gcp_s * dpy[sel], gcp_s * dpz[sel]
             g_cp_prim = jnp.stack([
                 R00[cp_k] * gcpx + R10[cp_k] * gcpy,
                 R01[cp_k] * gcpx + R11[cp_k] * gcpy,
                 R22[cp_k] * gcpz,
             ], axis=-1)
-            J_45 = (g_cp_prim[:, :, None] * B_cc[:, cp_q].T[:, None, :]).reshape(K_CP, 45)
+            J_45 = (g_cp_prim[:, :, None] * B_cc_T[cp_q][:, None, :]).reshape(K_CP, 45)
             m_cp = eye5[cp_j].T
             J_blk = m_cp[:, :, None] * J_45[None, :, :]
             JTJ_blk = jnp.matmul(J_blk.transpose(0, 2, 1), J_blk)
             g_cp = ((m_cp * r_cp[sel][None, :]) @ J_45).reshape(225)
-            return JTJ_blk, g_cp, J_45, m_cp, sel, jnp.bool_(True)
+            return JTJ_blk, g_cp, J_45, m_cp, sel, jnp.float32(1.0)
 
         def _cp_full(_):
-            cp_k, cp_j, cp_q = idx_cp // (5 * P_cc), (idx_cp // P_cc) % 5, idx_cp % P_cc
-            gcp_s = jnp.where(act_cp, w0[2] / req_cp / d_cp, 0.0)
+            cp_k = idx_cp // N_C0
+            cp_j = (idx_cp // P_cc) % 5
+            cp_q = idx_cp % P_cc
+            gcp_s = jnp.where(act_cp, w_cp / req_cp / d_cp, jnp.float32(0.0))
             gcpx, gcpy, gcpz = gcp_s * dpx, gcp_s * dpy, gcp_s * dpz
             g_cp_prim = jnp.stack([
                 R00[cp_k] * gcpx + R10[cp_k] * gcpy,
                 R01[cp_k] * gcpx + R11[cp_k] * gcpy,
                 R22[cp_k] * gcpz,
             ], axis=-1)
-            J_45 = (g_cp_prim[:, :, None] * B_cc[:, cp_q].T[:, None, :]).reshape(S, 45)
+            J_45 = (g_cp_prim[:, :, None] * B_cc_T[cp_q][:, None, :]).reshape(N_S, 45)
             m_cp = eye5[cp_j].T
             J_blk = m_cp[:, :, None] * J_45[None, :, :]
             JTJ_blk = jnp.matmul(J_blk.transpose(0, 2, 1), J_blk)
@@ -716,305 +907,321 @@ def make_stage_components(
                 jnp.zeros((K_CP, 45), jnp.float32),
                 jnp.zeros((5, K_CP), jnp.float32),
                 jnp.zeros((K_CP,), jnp.int32),
-                jnp.bool_(False),
+                jnp.float32(0.0),
             )
 
-        JTJ_cp_blocks, g_cp_cm, J_cp_45, m_cp, sel_cp, can_chord_cp = jax.lax.cond(
+        JTJ_cp_blocks, g_cp_cm, J_cp_45, m_cp, sel_cp, can_cp = jax.lax.cond(
             n_act_cp == 0,
             _cp_zero,
             lambda _: jax.lax.cond(n_act_cp <= K_CP, _cp_packed, _cp_full, None),
             None,
         )
 
-        # ---- 4. Coil-to-coil (exact packed K_CC rows + exact R_sym^T transpose) ----
-        d_cc1, dx_cc1, dy_cc1, dz_cc1, cj1, nq1, nq_end1, t_seg1 = _bidir_seg_proj(
-            ccx, ccy, ccz, apx30, apy30, apz30, idx_cc1, P_cc
-        )
-        d_cc_f = d_cc1.reshape(N_cc)
-        r_cc1 = (w0[1] * jax.nn.relu((req_cc * 1.10 - d_cc1) / req_cc)).reshape(N_cc)
-        act_cc = d_cc_f < req_cc * 1.10
-        n_act_cc = jnp.sum(act_cc.astype(jnp.int32))
+        # ---- 4. Top-2 distinct-coil bidirectional cc (exact packed K_CC1 / K_CC2) ----
+        m_ci = eye5[c_i_idx][:, :, None]
 
-        def _cc_zero(_):
-            return (
-                jnp.zeros((225, 225), jnp.float32),
-                jnp.zeros((225,), jnp.float32),
-                jnp.zeros((K_CC, 225), jnp.float32),
-                jnp.zeros((K_CC,), jnp.int32),
-                jnp.bool_(True),
+        def _cc_packed_term(sc_j, p_j, wt_scale, K_lim):
+            dx_cc, dy_cc, dz_cc, t_seg, p_o = _seg_proj_bidir_1d(c0x_1, c0y_1, c0z_1, apx_1, apy_1, apz_1, sc_j * P_cc, p_j, P_cc)
+            d_cc = jnp.sqrt(dx_cc * dx_cc + dy_cc * dy_cc + dz_cc * dz_cc + jnp.float32(1e-10))
+            act_cc = d_cc < req_cc * cc_thr
+            sc_cc = (w[1] * s_cc * wt_scale) / req_cc
+            r_cc_v = jnp.where(act_cc, sc_cc * (req_cc * cc_thr - d_cc), jnp.float32(0.0))
+            n_act = jnp.sum(act_cc.astype(jnp.int32))
+
+            def _z(_):
+                return (
+                    jnp.zeros((225, 225), jnp.float32),
+                    jnp.zeros((225,), jnp.float32),
+                    jnp.zeros((K_lim, 225), jnp.float32),
+                    jnp.zeros((K_lim,), jnp.int32),
+                    jnp.float32(1.0),
+                )
+
+            def _pk(_):
+                _, sel = jax.lax.top_k(req_cc * cc_thr - d_cc, K_lim)
+                d_s = d_cc[sel]
+                valid = (d_s < req_cc * cc_thr).astype(jnp.float32)
+                inv_d = (-sc_cc / d_s) * valid
+                gx, gy, gz = dx_cc[sel] * inv_d, dy_cc[sel] * inv_d, dz_cc[sel] * inv_d
+                sc_s = sc_j[sel]
+                s_s = sc_s // 5
+                c_s = sc_s % 5
+                g_loc_j = jnp.stack([
+                    -(R00[s_s] * gx + R10[s_s] * gy),
+                    -(R01[s_s] * gx + R11[s_s] * gy),
+                    -(R22[s_s] * gz),
+                ], axis=-1)
+                row_i = (jnp.stack([gx, gy, gz], axis=-1)[:, :, None] * B_cc_T[p_i_idx[sel]][:, None, :]).reshape(K_lim, 45)
+                ts_s = t_seg[sel]
+                B_q_seg = (jnp.float32(1.0) - ts_s)[:, None] * B_cc_T[p_j[sel]] + ts_s[:, None] * B_cc_T[p_o[sel]]
+                row_j = (g_loc_j[:, :, None] * B_q_seg[:, None, :]).reshape(K_lim, 45)
+                J_buf = (
+                    eye5[c_i_idx[sel]][:, :, None] * row_i[:, None, :]
+                    + eye5[c_s][:, :, None] * row_j[:, None, :]
+                ).reshape(K_lim, 225)
+                return J_buf.T @ J_buf, J_buf.T @ r_cc_v[sel], J_buf, sel, jnp.float32(1.0)
+
+            def _fl(_):
+                s_j = sc_j // 5
+                c_j = sc_j % 5
+                inv_dcc = -sc_cc / d_cc
+                gx = jnp.where(act_cc, dx_cc * inv_dcc, jnp.float32(0.0))
+                gy = jnp.where(act_cc, dy_cc * inv_dcc, jnp.float32(0.0))
+                gz = jnp.where(act_cc, dz_cc * inv_dcc, jnp.float32(0.0))
+                g_loc_j = jnp.stack([
+                    -(R00[s_j] * gx + R10[s_j] * gy),
+                    -(R01[s_j] * gx + R11[s_j] * gy),
+                    -(R22[s_j] * gz),
+                ], axis=-1)
+                row_i = (jnp.stack([gx, gy, gz], axis=-1)[:, :, None] * B_cc_T[p_i_idx][:, None, :]).reshape(N_C0, 45)
+                B_q_seg = (jnp.float32(1.0) - t_seg)[:, None] * B_cc_T[p_j] + t_seg[:, None] * B_cc_T[p_o]
+                row_j = (g_loc_j[:, :, None] * B_q_seg[:, None, :]).reshape(N_C0, 45)
+                J_cc_cm = (m_ci * row_i[:, None, :] + eye5[c_j][:, :, None] * row_j[:, None, :]).reshape(N_C0, 225)
+                return (
+                    J_cc_cm.T @ J_cc_cm,
+                    J_cc_cm.T @ r_cc_v,
+                    jnp.zeros((K_lim, 225), jnp.float32),
+                    jnp.zeros((K_lim,), jnp.int32),
+                    jnp.float32(0.0),
+                )
+
+            A_cc, g_cc, J_buf, sel, can_c = jax.lax.cond(
+                n_act == 0,
+                _z,
+                lambda _: jax.lax.cond(n_act <= K_lim, _pk, _fl, None),
+                None,
             )
+            return A_cc, g_cc, r_cc_v, J_buf, sel, can_c
 
-        def _cc_packed(_):
-            _, sel = jax.lax.top_k(req_cc * 1.10 - d_cc_f, K_CC)
-            d_s = d_cc_f[sel]
-            valid = (d_s < req_cc * 1.10).astype(jnp.float32)
-            coil_i = sel // P_cc
-            pt_p = sel % P_cc
-            dx_s = dx_cc1.reshape(N_cc)[sel]
-            dy_s = dy_cc1.reshape(N_cc)[sel]
-            dz_s = dz_cc1.reshape(N_cc)[sel]
-            cj_s = cj1.reshape(N_cc)[sel]
-            nq_s = nq1.reshape(N_cc)[sel]
-            nqe_s = nq_end1.reshape(N_cc)[sel]
-            ts_s = t_seg1.reshape(N_cc)[sel]
-            sym_k, prim_j = cj_s // 5, cj_s % 5
-
-            gcc_s = (-w0[1] / req_cc / d_s) * valid
-            gx, gy, gz = gcc_s * dx_s, gcc_s * dy_s, gcc_s * dz_s
-            g_pt = jnp.stack([gx, gy, gz], axis=-1)
-            J_i_45 = (g_pt[:, :, None] * B_cc[:, pt_p].T[:, None, :]).reshape(K_CC, 45)
-            # Exact R_sym[sym_k]^T @ (-g_pt)
-            g_prim = jnp.stack([
-                -(R00[sym_k] * gx + R10[sym_k] * gy),
-                -(R01[sym_k] * gx + R11[sym_k] * gy),
-                -(R22[sym_k] * gz),
-            ], axis=-1)
-            B_q_seg = (1.0 - ts_s)[:, None] * B_cc[:, nq_s].T + ts_s[:, None] * B_cc[:, nqe_s].T
-            J_j_45 = (g_prim[:, :, None] * B_q_seg[:, None, :]).reshape(K_CC, 45)
-            J_buf = (
-                eye5[coil_i][:, :, None] * J_i_45[:, None, :]
-                + eye5[prim_j][:, :, None] * J_j_45[:, None, :]
-            ).reshape(K_CC, 225)
-            return J_buf.T @ J_buf, J_buf.T @ r_cc1[sel], J_buf, sel, jnp.bool_(True)
-
-        def _cc_full(_):
-            sym_k, prim_j = cj1 // 5, cj1 % 5
-            gcc_s = jnp.where(d_cc1 < req_cc * 1.10, -w0[1] / req_cc / d_cc1, 0.0)
-            gx, gy, gz = gcc_s * dx_cc1, gcc_s * dy_cc1, gcc_s * dz_cc1
-            g_cc_pt = jnp.stack([gx, gy, gz], axis=-1)
-            J_cc_i = eye5[:, None, :, None, None] * (g_cc_pt[:, :, :, None] * B_cc.T[None, :, None, :])[:, :, None, :, :]
-            g_cc_prim = jnp.stack([
-                -(R00[sym_k] * gx + R10[sym_k] * gy),
-                -(R01[sym_k] * gx + R11[sym_k] * gy),
-                -(R22[sym_k] * gz),
-            ], axis=-1)
-            B_q_seg = (
-                (1.0 - t_seg1)[:, :, None] * B_cc[:, nq1].transpose(1, 2, 0)
-                + t_seg1[:, :, None] * B_cc[:, nq_end1].transpose(1, 2, 0)
-            )
-            J_cc_j = eye5[prim_j][:, :, :, None, None] * (g_cc_prim[:, :, None, :, None] * B_q_seg[:, :, None, None, :])
-            J_cc1 = (J_cc_i + J_cc_j).reshape(N_cc, 225)
-            return (
-                J_cc1.T @ J_cc1,
-                J_cc1.T @ r_cc1,
-                jnp.zeros((K_CC, 225), jnp.float32),
-                jnp.zeros((K_CC,), jnp.int32),
-                jnp.bool_(False),
-            )
-
-        JTJ_cc, g_cc_cm, J_cc_buf, sel_cc, can_chord_cc = jax.lax.cond(
-            n_act_cc == 0,
-            _cc_zero,
-            lambda _: jax.lax.cond(n_act_cc <= K_CC, _cc_packed, _cc_full, None),
-            None,
-        )
+        A_cc1, g_cc1, r_cc1, J_cc1_buf, sel_cc1, can_cc1 = _cc_packed_term(sc1, p1, jnp.float32(1.0), K_CC1)
+        A_cc2, g_cc2, r_cc2, J_cc2_buf, sel_cc2, can_cc2 = _cc_packed_term(sc2, p2, sc2_w, K_CC2)
 
         # ---- 5. Assemble normal equations & uniform cache/context ----
-        JTJ_blk = JTJ_cv_only + JTJ_arc_blocks + JTJ_cp_blocks
-        JTJ_cm = JTJ_cc + jax.scipy.linalg.block_diag(*[JTJ_blk[i] for i in range(5)]) + jnp.diag(sr2)
-        JTJ = JTJ_fe.at[:225, :225].add(JTJ_cm)
-        JTJ = JTJ.at[225:, 225:].add(jnp.diag(jnp.full((5,), 0.04, jnp.float32)))
+        spec_r = jnp.where(al_b, spec_al_m, spec_nom_m)
+        spec_v = jnp.broadcast_to(spec_r[None, None, :], (5, 3, 15)).reshape(225)
+        spec2 = spec_v * spec_v
 
-        g_cm = g_cp_cm + g_cc_cm + g_cv_only + g_arc_cm + sr2 * x0[:225]
+        JTJ_blk = JTJ_cv_only + JTJ_arc_blocks + JTJ_cp_blocks
+        JTJ_cm = A_cc1 + A_cc2 + jax.scipy.linalg.block_diag(*[JTJ_blk[i] for i in range(5)]) + jnp.diag(spec2)
+        JTJ = JTJ_fe.at[:225, :225].add(JTJ_cm)
+        JTJ = JTJ.at[225:, 225:].add(jnp.diag(jnp.full((5,), jnp.float32(0.04), jnp.float32)))
+
+        g_cm = g_cv_only + g_arc_cm + g_cp_cm + g_cc1 + g_cc2 + spec2 * x0[:225]
         g_0 = g_fe.at[:225].add(g_cm)
 
-        c0_val = 0.5 * (
-            jnp.sum(r_fe ** 2)
-            + jnp.sum(r_cc1 ** 2)
-            + jnp.sum(r_cp ** 2)
-            + jnp.sum(r_cv ** 2)
-            + jnp.sum(r_arc ** 2)
-            + jnp.sum((sr * x0[:225]) ** 2)
+        c0_val = jnp.float32(0.5) * (
+            jnp.sum(r_fe * r_fe)
+            + jnp.sum(r_cc1 * r_cc1)
+            + jnp.sum(r_cc2 * r_cc2)
+            + jnp.sum(r_cp * r_cp)
+            + jnp.sum(r_cv * r_cv)
+            + jnp.sum(r_arc * r_arc)
+            + jnp.sum((spec_v * x0[:225]) ** 2)
         )
-        can_chord = can_chord_cc & can_chord_cp & can_chord_cv
+        can_chord_f = can_cc1 * can_cc2 * can_cp * can_cv
 
         J_cache = (
             J_fe_w,
-            J_cc_buf,
+            J_cc1_buf,
+            J_cc2_buf,
             J_cp_45,
             m_cp,
             J_cv_buf,
             J_arc_n,
             JTJ_arc_blocks,
             g_arc_cm,
-            sr2,
-            can_chord,
+            spec2,
+            can_chord_f,
         )
-        if pad_ctx:
-            stage_ctx = (
-                _pad2d_last(idx_cc1, MAX_P_CC),
-                _pad1d(idx_cp, MAX_S),
-                sel_fe,
-                sel_cc,
-                sel_cp,
-                sel_cv,
-            )
-        else:
-            stage_ctx = (idx_cc1, idx_cp, sel_fe, sel_cc, sel_cp, sel_cv)
+        stage_ctx = (
+            _pad1d(idx_cp, MAX_S),
+            _pad1d(sc1, MAX_N_C0),
+            _pad1d(p1, MAX_N_C0),
+            _pad1d(sc2, MAX_N_C0),
+            _pad1d(p2, MAX_N_C0),
+            sel_fe,
+            sel_cc1,
+            sel_cc2,
+            sel_cp,
+            sel_cv,
+        )
         return JTJ, g_0, c0_val, J_cache, stage_ctx
 
-    def eval_trial(x_try, w0, surf, reqs, stage_ctx):
-        sx, sy, sz, _, _, _, _, _, _, mr_unit = surf
-        req_cc = jnp.maximum(reqs[0], 1e-3) * mr_unit
-        req_cp = jnp.maximum(reqs[1], 1e-3) * mr_unit
-        req_cv = jnp.maximum(reqs[2], 1e-3) / mr_unit
-        req_fe = jnp.maximum(reqs[3], 1e-3)
-
-        idx_cc1_p, idx_cp_p, sel_fe, sel_cc, sel_cp, sel_cv = stage_ctx
-        idx_cc1 = idx_cc1_p[:, :P_cc] if pad_ctx else idx_cc1_p
-        idx_cp = idx_cp_p[:S] if pad_ctx else idx_cp_p
+    def eval_trial(x_try, w, mu, reqs, mr_unit, surf_geom, surf_dual, use_al, thr_base, use_hom, stage_ctx):
+        (
+            _, _, _, sx1, sy1, sz1, _, _, _, _,
+            ethx, ethy, ethz, ezex, ezey, ezez,
+            dtx, dty, dtz, dzx, dzy, dzz, dth_max, dze_max, _,
+        ) = surf_geom
+        al_b, req_cc, req_cp, req_cv, req_fe, s_fe, s_cp, s_cc, sc2_w, fe_thr, cc_thr, cp_thr, cv_thr = _stage_params(
+            w, mu, reqs, mr_unit, use_al, thr_base, use_hom
+        )
+        idx_cp_p, sc1_p, p1_p, sc2_p, p2_p, sel_fe, sel_cc1, sel_cc2, sel_cp, sel_cv = stage_ctx
+        idx_cp = idx_cp_p[:N_S]
+        sc1, p1 = sc1_p[:N_C0], p1_p[:N_C0]
+        sc2, p2 = sc2_p[:N_C0], p2_p[:N_C0]
 
         cm_t = x_try[:225].reshape(5, 3, 15)
-        ci_t = x_try[225:] * 1e5
-        ccx_t, ccy_t, ccz_t = cm_t[:, 0, :] @ B_cc, cm_t[:, 1, :] @ B_cc, cm_t[:, 2, :] @ B_cc
-        apx_t, apy_t, apz_t = _sym_coords(ccx_t, ccy_t, ccz_t)
-        apx30_t, apy30_t, apz30_t = apx_t.reshape(30, P_cc), apy_t.reshape(30, P_cc), apz_t.reshape(30, P_cc)
-        apx1_t, apy1_t, apz1_t = apx30_t.reshape(30 * P_cc), apy30_t.reshape(30 * P_cc), apz30_t.reshape(30 * P_cc)
+        ci_t = x_try[225:] * jnp.float32(1e5)
 
-        d_cc1_t, _, _, _, _, _, _, _ = _bidir_seg_proj(ccx_t, ccy_t, ccz_t, apx30_t, apy30_t, apz30_t, idx_cc1, P_cc)
-        r_cc_t = (w0[1] * jax.nn.relu((req_cc * 1.10 - d_cc1_t) / req_cc)).reshape(N_cc)
-
-        d_cp_t = jnp.sqrt(
-            (sx[:, 0] - apx1_t[idx_cp]) ** 2
-            + (sy[:, 0] - apy1_t[idx_cp]) ** 2
-            + (sz[:, 0] - apz1_t[idx_cp]) ** 2
-            + 1e-8
-        )
-        r_cp_t = w0[2] * jax.nn.relu((req_cp * 1.09 - d_cp_t) / req_cp)
-
-        fe_t = _biotsavart_fe_sgemm(cm_t, ci_t, B_bs, dB_bs_dt, surf)
+        # 1. Exact SGEMM Biot-Savart on primal (+ dual in s30)
+        _, _, _, _, _, _, all_I, P_mat, p2_bs, Q = _biotsavart_prep_fix(cm_t, ci_t, B_bs, dB_bs_dt, P_bs)
+        fe_p, *_ = _biotsavart_eval_surf(P_mat, p2_bs, all_I, Q, surf_geom)
+        if use_dual_fe:
+            fe_d, *_ = _biotsavart_eval_surf(P_mat, p2_bs, all_I, Q, surf_dual)
+            fe_t = jnp.concatenate([fe_p, fe_d], axis=0)
+        else:
+            fe_t = fe_p
         abs_fe_t = jnp.abs(fe_t)
-        r_fe_t = 0.02 * (fe_t / req_fe) + w0[0] * jnp.sign(fe_t) * jax.nn.relu((abs_fe_t - req_fe * 0.65) / req_fe)
+        w_fe = w[0] * s_fe
+        fe_base = jnp.float32(0.02) * s_fe
+        r_fe_t = fe_base * (fe_t / req_fe) + w_fe * jnp.sign(fe_t) * jax.nn.relu((abs_fe_t - req_fe * fe_thr) / req_fe)
 
+        # 2. Frozen-index cp (_surf_cell_proj) & Top-2 bidir cc
+        cc0x, cc0y, cc0z = cm_t[:, 0, :] @ B_cc, cm_t[:, 1, :] @ B_cc, cm_t[:, 2, :] @ B_cc
+        apx, apy, apz = _sym_coords(cc0x, cc0y, cc0z)
+        M_cc = 30 * P_cc
+        apx_1, apy_1, apz_1 = apx.reshape(M_cc), apy.reshape(M_cc), apz.reshape(M_cc)
+        c0x_1, c0y_1, c0z_1 = cc0x.reshape(N_C0), cc0y.reshape(N_C0), cc0z.reshape(N_C0)
+
+        cpx_t, cpy_t, cpz_t = apx_1[idx_cp], apy_1[idx_cp], apz_1[idx_cp]
+        spx_t, spy_t, spz_t = _surf_cell_proj(
+            sx1, sy1, sz1, ethx, ethy, ethz, ezex, ezey, ezez,
+            dtx, dty, dtz, dzx, dzy, dzz, dth_max, dze_max, cpx_t, cpy_t, cpz_t
+        )
+        d_cp_t = jnp.sqrt((spx_t - cpx_t) ** 2 + (spy_t - cpy_t) ** 2 + (spz_t - cpz_t) ** 2 + jnp.float32(1e-8))
+        r_cp_t = (w[2] * s_cp) * jax.nn.relu((req_cp * cp_thr - d_cp_t) / req_cp)
+
+        dx1, dy1, dz1, _, _ = _seg_proj_bidir_1d(c0x_1, c0y_1, c0z_1, apx_1, apy_1, apz_1, sc1 * P_cc, p1, P_cc)
+        d_cc1_t = jnp.sqrt(dx1 * dx1 + dy1 * dy1 + dz1 * dz1 + jnp.float32(1e-10))
+        r_cc1_t = (w[1] * s_cc) * jax.nn.relu((req_cc * cc_thr - d_cc1_t) / req_cc)
+
+        dx2, dy2, dz2, _, _ = _seg_proj_bidir_1d(c0x_1, c0y_1, c0z_1, apx_1, apy_1, apz_1, sc2 * P_cc, p2, P_cc)
+        d_cc2_t = jnp.sqrt(dx2 * dx2 + dy2 * dy2 + dz2 * dz2 + jnp.float32(1e-10))
+        r_cc2_t = (w[1] * s_cc * sc2_w) * jax.nn.relu((req_cc * cc_thr - d_cc2_t) / req_cc)
+
+        # 3. Curvature & Nyquist arclength + cusp speed ratio (eps bit-exact with eval_metrics_30)
         dcx_t, dcy_t, dcz_t = cm_t[:, 0, :] @ dB_cv, cm_t[:, 1, :] @ dB_cv, cm_t[:, 2, :] @ dB_cv
         d2x_t, d2y_t, d2z_t = cm_t[:, 0, :] @ d2B_cv, cm_t[:, 1, :] @ d2B_cv, cm_t[:, 2, :] @ d2B_cv
-        spd2_t = dcx_t * dcx_t + dcy_t * dcy_t + dcz_t * dcz_t + 1e-8
+        spd2_t = dcx_t * dcx_t + dcy_t * dcy_t + dcz_t * dcz_t + jnp.float32(1e-10)
         spd_t = jnp.sqrt(spd2_t)
         crx_t, cry_t, crz_t = dcy_t * d2z_t - dcz_t * d2y_t, dcz_t * d2x_t - dcx_t * d2z_t, dcx_t * d2y_t - dcy_t * d2x_t
-        curv_t = jnp.sqrt(crx_t * crx_t + cry_t * cry_t + crz_t * crz_t + 1e-10) / (spd_t * spd2_t)
-        r_cv_t = w0[3] * jax.nn.relu((curv_t - req_cv * cv_margin) / req_cv)
+        curv_t = jnp.sqrt(crx_t * crx_t + cry_t * cry_t + crz_t * crz_t + jnp.float32(1e-12)) / (spd_t * spd2_t)
+        r_cv_t = (w[3] * cv_norm) * jax.nn.relu((curv_t - req_cv * cv_thr) / req_cv)
 
-        if use_stride_arc:
-            spd_a_t = spd_t[:, ::arc_stride]
-        else:
-            dcx_a = cm_t[:, 0, :] @ _dB_arc_base
-            dcy_a = cm_t[:, 1, :] @ _dB_arc_base
-            dcz_a = cm_t[:, 2, :] @ _dB_arc_base
-            spd_a_t = jnp.sqrt(dcx_a * dcx_a + dcy_a * dcy_a + dcz_a * dcz_a + 1e-8)
-        mean_spd_t = jnp.mean(spd_a_t, axis=-1, keepdims=True) + 1e-6
-        r_arc_t = r_arc_coef * (spd_a_t - mean_spd_t) / mean_spd_t
+        spd_a_t = spd_t[:, ::arc_stride]
+        mean_spd_a = jnp.mean(spd_a_t, axis=-1, keepdims=True) + jnp.float32(1e-6)
+        spd_rat_a = spd_a_t / mean_spd_a
+        arc_base = jnp.where(al_b, jnp.float32(0.55), jnp.float32(1.25))
+        r_arc_t = (arc_base * arc_scale) * (spd_rat_a - jnp.float32(1.0)) - (jnp.float32(2.0) * arc_scale) * jax.nn.relu(jnp.float32(0.18) - spd_rat_a)
 
-        c_try = 0.5 * (
-            jnp.sum(r_fe_t ** 2)
-            + jnp.sum(r_cc_t ** 2)
-            + jnp.sum(r_cp_t ** 2)
-            + jnp.sum(r_cv_t ** 2)
-            + jnp.sum(r_arc_t ** 2)
-            + jnp.sum((sr * x_try[:225]) ** 2)
+        spec_r = jnp.where(al_b, spec_al_m, spec_nom_m)
+        spec_v = jnp.broadcast_to(spec_r[None, None, :], (5, 3, 15)).reshape(225)
+        c_try = jnp.float32(0.5) * (
+            jnp.sum(r_fe_t * r_fe_t)
+            + jnp.sum(r_cc1_t * r_cc1_t)
+            + jnp.sum(r_cc2_t * r_cc2_t)
+            + jnp.sum(r_cp_t * r_cp_t)
+            + jnp.sum(r_cv_t * r_cv_t)
+            + jnp.sum(r_arc_t * r_arc_t)
+            + jnp.sum((spec_v * x_try[:225]) ** 2)
         )
 
         max_fe_t = jnp.max(abs_fe_t)
         max_cv_t = jnp.max(curv_t) * mr_unit
+        mean_spd_full = jnp.mean(spd_t, axis=-1, keepdims=True) + jnp.float32(1e-6)
+        min_spd_rat_t = jnp.min(spd_t / mean_spd_full)
         min_cc_t = jnp.min(d_cc1_t) / mr_unit
         min_cp_t = jnp.min(d_cp_t) / mr_unit
+
+        cc_eff, cp_eff = _effective_geom_reqs(reqs)
         stage_ok = (
             (max_fe_t <= reqs[3] * fe_m)
             & (max_cv_t <= reqs[2] * cv_m)
-            & (min_cc_t >= reqs[0] * cc_m)
-            & (min_cp_t >= reqs[1] * cp_m)
+            & (min_cc_t >= cc_eff * cc_m)
+            & (min_cp_t >= cp_eff * cp_m)
+            & (min_spd_rat_t >= jnp.float32(0.18))
         )
-
         trial_res = (
             r_fe_t[sel_fe],
-            r_cc_t[sel_cc],
+            r_cc1_t[sel_cc1],
+            r_cc2_t[sel_cc2],
             r_cp_t[sel_cp],
             jnp.take_along_axis(r_cv_t, sel_cv, axis=-1),
             r_arc_t,
         )
-        return c_try, trial_res, stage_ok, max_fe_t, max_cv_t, min_cc_t, min_cp_t
+        return c_try, trial_res, stage_ok, max_fe_t, max_cv_t, min_cc_t, min_cp_t, min_spd_rat_t
 
     return assemble, eval_trial
 
 
-def _cached_grad_phys(J_cache, r_fe_sel, r_cc_sel, r_cp_sel, r_cv_sel):
-    """Exact J_phys(x0)^T @ r_phys(x_t) with weights consistent with JTJ_0 / Linv_eq."""
-    J_fe_w, J_cc_buf, J_cp_45, m_cp, J_cv_buf, _, _, _, _, _ = J_cache
+def _cached_grad_phys(J_cache, r_fe_sel, r_cc1_sel, r_cc2_sel, r_cp_sel, r_cv_sel):
+    J_fe_w, J_cc1_buf, J_cc2_buf, J_cp_45, m_cp, J_cv_buf, _, _, _, _, _ = J_cache
     g_fe = J_fe_w.T @ r_fe_sel
-    g_cc = J_cc_buf.T @ r_cc_sel
+    g_cc = J_cc1_buf.T @ r_cc1_sel + J_cc2_buf.T @ r_cc2_sel
     g_cp = ((m_cp * r_cp_sel[None, :]) @ J_cp_45).reshape(225)
     g_cv = jnp.matmul(J_cv_buf.transpose(0, 2, 1), r_cv_sel[:, :, None]).reshape(225)
     return g_fe.at[:225].add(g_cc + g_cp + g_cv)
 
 
 def _cached_grad_chord(J_cache, trial_res, x_cur):
-    r_fe_sel, r_cc_sel, r_cp_sel, r_cv_sel, r_arc_t = trial_res
-    J_arc_n = J_cache[5]
-    sr2 = J_cache[8]
-    g_phys = _cached_grad_phys(J_cache, r_fe_sel, r_cc_sel, r_cp_sel, r_cv_sel)
+    r_fe_sel, r_cc1_sel, r_cc2_sel, r_cp_sel, r_cv_sel, r_arc_t = trial_res
+    J_arc_n = J_cache[6]
+    spec2 = J_cache[9]
+    g_phys = _cached_grad_phys(J_cache, r_fe_sel, r_cc1_sel, r_cc2_sel, r_cp_sel, r_cv_sel)
     g_arc = jnp.matmul(J_arc_n.transpose(0, 2, 1), r_arc_t[:, :, None]).reshape(225)
-    return g_phys.at[:225].add(g_arc + sr2 * x_cur[:225])
+    return g_phys.at[:225].add(g_arc + spec2 * x_cur[:225])
 
 
 def _geodesic_acc_rhs(J_cache, JTJ, g_0, x0, v, trial_res_1):
     """Exact clip-safe J_phys(x0)^T @ (r_phys(x0 + v) - r_phys(x0) - J_phys(x0) v)."""
-    r_fe_sel, r_cc_sel, r_cp_sel, r_cv_sel, _ = trial_res_1
-    JTJ_arc_blocks = J_cache[6]
-    g_arc_0 = J_cache[7]
-    sr2 = J_cache[8]
-    g_1_frozen = _cached_grad_phys(J_cache, r_fe_sel, r_cc_sel, r_cp_sel, r_cv_sel)
-    g_0_phys = g_0.at[:225].add(-(g_arc_0 + sr2 * x0[:225]))
+    r_fe_sel, r_cc1_sel, r_cc2_sel, r_cp_sel, r_cv_sel, _ = trial_res_1
+    JTJ_arc_blocks = J_cache[7]
+    g_arc_0 = J_cache[8]
+    spec2 = J_cache[9]
+    g_1_frozen = _cached_grad_phys(J_cache, r_fe_sel, r_cc1_sel, r_cc2_sel, r_cp_sel, r_cv_sel)
+    g_0_phys = g_0.at[:225].add(-(g_arc_0 + spec2 * x0[:225]))
     jtj_arc_v = jnp.matmul(JTJ_arc_blocks, v[:225].reshape(5, 45, 1)).reshape(225)
     jtj_phys_v = (
         (JTJ @ v)
         .at[:225]
-        .add(-(jtj_arc_v + sr2 * v[:225]))
+        .add(-(jtj_arc_v + spec2 * v[:225]))
         .at[225:]
         .add(jnp.float32(-0.04) * v[225:])
     )
     return g_1_frozen - g_0_phys - jtj_phys_v
 
 
-def _clip_step(dx, max_norm=1.0):
-    return dx * jnp.minimum(jnp.float32(1.0), jnp.float32(max_norm) / jnp.sqrt(jnp.sum(dx * dx) + 1e-12))
+def _clip_step(dx, al_b, tr_al_cur):
+    dx_cm = dx[:225]
+    dx_ci = dx[225:]
+    s_nom = jnp.minimum(jnp.float32(1.0), jnp.float32(1.0) / jnp.sqrt(jnp.sum(dx * dx) + jnp.float32(1e-12)))
+    s_cm = jnp.minimum(jnp.float32(1.0), tr_al_cur / jnp.sqrt(jnp.sum(dx_cm * dx_cm) + jnp.float32(1e-12)))
+    s_ci = jnp.minimum(jnp.float32(1.0), jnp.float32(1.5) / jnp.sqrt(jnp.sum(dx_ci * dx_ci) + jnp.float32(1e-12)))
+    return dx * jnp.where(al_b, jnp.minimum(s_cm, s_ci), s_nom)
 
 
+# ---- Compact 2-matrix surface evaluators (exact DESC LinearGrid(80,80) half-period checkerboard in s30!) ----
 eval_surf_16 = make_surf_geom(16, 16)
 eval_surf_24 = make_surf_geom(24, 24)
-eval_surf_30 = make_surf_geom(30, 30)
-eval_surf_30_dual = make_surf_geom(30, 30, stagger=True)
-eval_surf_36 = make_surf_geom(36, 36)
+eval_surf_30 = make_surf_geom(40, 21, stagger=False)
+eval_surf_30_dual = make_surf_geom(40, 20, stagger=True)
 
-eval_metrics_16, _ = make_metrics_checker(16, 16, 24, 64, 120)
-eval_metrics_30, eval_cc_cp_30 = make_metrics_checker(30, 30, 40, 112, 192)
+eval_metrics_16, _ = make_metrics_checker(32, 96, 96, c2f_stride=2)
+eval_metrics_30, eval_cc_cp_30 = make_metrics_checker(64, 224, 288, c2f_stride=4)
 
-# Exact square stage grids with active-row compressed Jacobians + Top-2 c2f cc/cp + hoisted Cholesky
 s16_asm, s16_eval = make_stage_components(
-    16, 16, 20, 64, 96, spec_mult=1.0, cv_margin=0.88, ok_margins=(0.86, 0.84, 1.05, 1.05), c2f_stride=1, pad_ctx=True
+    16, 16, 20, 64, 96, spec_mult=1.0, spec_al=0.04, ok_margins=(0.86, 0.92, 1.05, 1.05),
+    c2f_stride=1, use_dual_fe=False, fe_homotopy_al=2.2,
 )
 s24_asm, s24_eval = make_stage_components(
-    24, 24, 28, 80, 120, spec_mult=1.0, cv_margin=0.88, ok_margins=(0.85, 0.88, 1.045, 1.045), c2f_stride=2, pad_ctx=True
+    24, 24, 32, 80, 144, spec_mult=1.0, spec_al=0.015, ok_margins=(0.88, 0.93, 1.045, 1.045),
+    c2f_stride=2, use_dual_fe=False, fe_homotopy_al=1.35,
 )
 s30_asm, s30_eval = make_stage_components(
-    30, 30, 40, 112, 192, spec_mult=0.3, cv_margin=0.86, ok_margins=(0.84, 0.90, 1.04, 1.04), c2f_stride=4, pad_ctx=True
+    40, 21, 64, 128, 288, spec_mult=0.3, spec_al=0.005, ok_margins=(0.91, 0.95, 1.03, 1.03),
+    c2f_stride=4, use_dual_fe=True, fe_homotopy_al=1.0,
 )
-s36_asm, s36_eval = make_stage_components(
-    36, 36, 40, 112, 192, spec_mult=0.3, cv_margin=0.86, ok_margins=(0.84, 0.90, 1.04, 1.04), c2f_stride=4, pad_ctx=False
-)
-
-
-def _s36_step_fn(x0, w0, lam0, surf36, reqs):
-    """Single equilibrated direct-Cholesky step for optional 36x36 anti-aliasing polish."""
-    JTJ, g_0, c0_val, _, stage_ctx = s36_asm(x0, w0, surf36, reqs)
-    A = JTJ + lam0 * jnp.diag(jnp.maximum(jnp.diag(JTJ), 1e-2) * diag_reg) + 1e-4 * jnp.eye(230, dtype=jnp.float32)
-    Linv_eq, inv_d = chol_factor_inv_eq(A)
-    dx = _clip_step(-chol_solve_eq(Linv_eq, inv_d, g_0))
-    x_try = x0 + dx
-    c_try, _, stage_ok, _, _, _, _ = s36_eval(x_try, w0, surf36, reqs, stage_ctx)
-    acc = c_try < c0_val
-    xv = jnp.where(acc, x_try, x0)
-    lam_v = jnp.where(acc, jnp.maximum(lam0 * 0.4, 1e-3), jnp.minimum(lam0 * 3.5, 20.0))
-    w_out = jnp.where(acc, jnp.minimum(w0 * 2.2, 600.0), w0)
-    return xv, w_out, lam_v, acc & stage_ok
 
 
 def _load_warmstart_params():
@@ -1034,189 +1241,137 @@ def _load_warmstart_params():
 
 
 v20_p, _loaded_ckpt = _load_warmstart_params()
-wt = jnp.array([12.0, 16.0, 16.0, 16.0], jnp.float32)
+wt_nom = jnp.array([12.0, 18.0, 18.0, 16.0], jnp.float32)
+wt_al = jnp.array([16.0, 28.0, 32.0, 20.0], jnp.float32)
+w_floor = jnp.array([4.0, 6.0, 6.0, 6.0], jnp.float32)
+w_decay = jnp.array([0.80, 0.80, 0.85, 0.85], jnp.float32)
+w_cap = jnp.array([800.0, 800.0, 800.0, 800.0], jnp.float32)
+mu_max = jnp.array([0.16, 0.10, 0.10, 0.10], jnp.float32)
+thr_al = jnp.array([0.74, 1.065, 1.065, 0.925], jnp.float32)
+thr_wp1 = jnp.array([0.80, 1.050, 1.050, 0.940], jnp.float32)
+# Margins strictly inside feasibility on DESC-aligned (40x21+40x20, P_bs=64) + bidir cp + P_cc=224 midpoint + P_cv=288 + cusp:
+esc_margin = jnp.array([0.135, 0.050, 0.050, 0.090], jnp.float32)  # fe<=0.975, cc>=1.010, cp>=1.010, cv<=0.990
+al_target = jnp.array([0.115, 0.035, 0.035, 0.065], jnp.float32)   # fe<=0.955, cc>=1.025, cp>=1.025, cv<=0.965
+att_stop = jnp.array([0.095, 0.040, 0.040, 0.060], jnp.float32)    # fe<=0.935, cc>=1.020, cp>=1.020, cv<=0.960
+in_stop_nom = jnp.array([0.080, 0.035, 0.035, 0.050], jnp.float32) # fe<=0.920, cc>=1.025, cp>=1.025, cv<=0.950
+in_stop_al = jnp.array([0.115, 0.035, 0.035, 0.065], jnp.float32)
 
 
-def _dummy_trial_res():
-    return (
-        jnp.zeros((K_FE,), jnp.float32),
-        jnp.zeros((K_CC,), jnp.float32),
-        jnp.zeros((K_CP,), jnp.float32),
-        jnp.zeros((5, K_CV), jnp.float32),
-        jnp.zeros((5, P_ARC), jnp.float32),
-    )
-
-
-def run_lm_loop(x0, v4_0, surf16, surf24, surf30, req, max_steps=38, init_exact=False):
-    bv0_raw = jnp.max(v4_0)
-    bv0 = bv0_raw if init_exact else jnp.maximum(bv0_raw, jnp.float32(1e3))
-    # Stronger initial trust-region damping & extra coarse unfolding steps for far-from-basin offset seeds
-    is_far_seed = bv0_raw > jnp.float32(5.0)
-    lam_init = jnp.where(is_far_seed, jnp.float32(0.30), jnp.float32(0.05))
-    s16_cap = jnp.where(is_far_seed, jnp.int32(S16_OFF_STEPS - 1), jnp.int32(S16_MAX_STEPS - 1))
-    s24_cap = jnp.where(is_far_seed, jnp.int32(S24_OFF_STEPS - 1), jnp.int32(S24_MAX_STEPS - 1))
+def run_lm_loop(x_init, v4_init, surf16, surf24, surf30, surf30_dual, mr_u, req, mode, start_stage, lam0, init_exact_f):
+    # mode: 0=fast nominal LM (att 0..2), 1=tail AL warm-polish (att 3), 2=tail AL + homotopy (att 4)
+    bv0_raw = jnp.max(v4_init).astype(jnp.float32)
+    bv0 = jnp.where(init_exact_f > jnp.float32(0.5), bv0_raw, jnp.maximum(bv0_raw, jnp.float32(1e3)))
+    bv4_0 = jnp.where(init_exact_f > jnp.float32(0.5), v4_init, jnp.maximum(v4_init, jnp.float32(1e3)))
+    al_b = mode > jnp.int32(0)
+    use_al = jnp.where(al_b, jnp.float32(1.0), jnp.float32(0.0))
+    use_hom = jnp.where(mode == jnp.int32(2), jnp.float32(1.0), jnp.float32(0.0))
+    max_steps = jnp.where(mode == jnp.int32(0), jnp.int32(36), jnp.where(mode == jnp.int32(1), jnp.int32(44), jnp.int32(50)))
+    thr_b = jnp.where(mode == jnp.int32(1), thr_wp1, thr_al)
+    w_init_wp = jnp.where(v4_init > al_target, wt_al * jnp.float32(2.0), w_floor)
+    w_init = jnp.where(mode == jnp.int32(1), w_init_wp, jnp.where(al_b, wt_al, wt_nom))
+    is_far = bv0_raw > jnp.float32(5.0)
+    s16_cap = jnp.where(is_far | (mode == jnp.int32(2)), jnp.int32(S16_OFF_STEPS - 1), jnp.int32(S16_MAX_STEPS - 1))
+    s24_cap = jnp.where(is_far | (mode == jnp.int32(2)), jnp.int32(S24_OFF_STEPS - 1), jnp.int32(S24_MAX_STEPS - 1))
     contract2 = jnp.float32(CHORD_CONTRACT * CHORD_CONTRACT)
+    eye230_reg = jnp.float32(1e-4) * jnp.eye(230, dtype=jnp.float32)
 
-    def _dispatch_eval_trial(stage, x_try, w, stage_ctx):
+    def _dispatch_eval(stage, x_try, w, mu, stage_ctx):
         return jax.lax.cond(
             stage == 0,
-            lambda _: s16_eval(x_try, w, surf16, req, stage_ctx),
+            lambda _: s16_eval(x_try, w, mu, req, mr_u, surf16, surf30_dual, use_al, thr_b, use_hom, stage_ctx),
             lambda _: jax.lax.cond(
                 stage == 1,
-                lambda __: s24_eval(x_try, w, surf24, req, stage_ctx),
-                lambda __: s30_eval(x_try, w, surf30, req, stage_ctx),
+                lambda __: s24_eval(x_try, w, mu, req, mr_u, surf24, surf30_dual, use_al, thr_b, use_hom, stage_ctx),
+                lambda __: s30_eval(x_try, w, mu, req, mr_u, surf30, surf30_dual, use_al, thr_b, use_hom, stage_ctx),
                 None,
             ),
             None,
         )
 
     def cond(carry):
-        _, _, _, k, _, _, _, bv, _ = carry
-        return (k < max_steps) & (bv > 0.0)
+        k_c, st_c, bv_c, bv4_c = carry[4], carry[5], carry[8], carry[10]
+        al_done = al_b & (st_c == jnp.int32(2)) & (k_c >= jnp.int32(2)) & (jnp.max(bv4_c - in_stop_al) <= jnp.float32(0.0))
+        nom_done = (~al_b) & (jnp.max(bv4_c - in_stop_nom) <= jnp.float32(0.0))
+        return (k_c < max_steps) & (bv_c > jnp.float32(0.0)) & (~al_done) & (~nom_done)
 
     def body(carry):
-        x, w, l, k, stage, k_stage, bx, bv, v4 = carry
+        x, w, mu, l, k, stage, k_stage, bx, bv, v4, bv4 = carry
+        tr_al_cur = jnp.where(stage == 0, jnp.float32(0.14), jnp.where(stage == 1, jnp.float32(0.24), jnp.float32(0.38)))
 
-        # 1. Stage-specific Jacobian assembly (uniform outputs across s16 / s24 / s30)
+        # 1. Stage-specific active-row Jacobian assembly
         JTJ, g_0, c0_val, J_cache, stage_ctx = jax.lax.cond(
             stage == 0,
-            lambda _: s16_asm(x, w, surf16, req),
+            lambda _: s16_asm(x, w, mu, req, mr_u, surf16, surf30_dual, use_al, thr_b, use_hom),
             lambda _: jax.lax.cond(
                 stage == 1,
-                lambda __: s24_asm(x, w, surf24, req),
-                lambda __: s30_asm(x, w, surf30, req),
+                lambda __: s24_asm(x, w, mu, req, mr_u, surf24, surf30_dual, use_al, thr_b, use_hom),
+                lambda __: s30_asm(x, w, mu, req, mr_u, surf30, surf30_dual, use_al, thr_b, use_hom),
                 None,
             ),
             None,
         )
-        can_chord = J_cache[9]
-        d_scale = jnp.maximum(jnp.diag(JTJ), 1e-2) * diag_reg
-        eye230_reg = 1e-4 * jnp.eye(230, dtype=jnp.float32)
+        can_chord = J_cache[10] > jnp.float32(0.5)
 
-        # 2. ONE hoisted equilibrated Cholesky + Geodesic Acceleration (+ optional cached-JTJ lam-retry)
-        def _solve_once(lam_cur, r_idx):
-            A = JTJ + lam_cur * jnp.diag(d_scale) + eye230_reg
-            Linv_eq, inv_d = chol_factor_inv_eq(A)
-            v = _clip_step(-chol_solve_eq(Linv_eq, inv_d, g_0))
-            n2_v = jnp.sum(v * v)
-            x_1 = x + v
-            c_1, tres_1, sok_1, fe_1, cv_1, cc_1, cp_1 = _dispatch_eval_trial(stage, x_1, w, stage_ctx)
-            acc_1 = c_1 < c0_val
+        # 2. ONE hoisted equilibrated recursive BLAS-3 Cholesky + clip-safe Geodesic Acceleration
+        d_scale = jnp.maximum(jnp.diag(JTJ), jnp.float32(1e-2)) * diag_reg
+        A = JTJ + l * jnp.diag(d_scale) + eye230_reg
+        Linv_eq, inv_d = chol_factor_inv_eq(A)
+        v = _clip_step(-chol_solve_eq(Linv_eq, inv_d, g_0), al_b, tr_al_cur)
+        n2_v = jnp.sum(v * v)
+        x_1 = x + v
+        c_1, tres_1, sok_1, fe_1, cv_1, cc_1, cp_1, sr_1 = _dispatch_eval(stage, x_1, w, mu, stage_ctx)
+        acc_1 = c_1 < c0_val
 
-            if USE_GA:
-                def _try_geodesic(_):
-                    g_acc = _geodesic_acc_rhs(J_cache, JTJ, g_0, x, v, tres_1)
-                    half_a = -chol_solve_eq(Linv_eq, inv_d, g_acc)
-                    n2_ha = jnp.sum(half_a * half_a)
-                    ga_ok = (n2_ha <= jnp.float32(0.375 * 0.375) * n2_v) & (n2_ha > jnp.float32(1e-14))
+        if USE_GA:
+            def _try_ga(_):
+                g_acc = _geodesic_acc_rhs(J_cache, JTJ, g_0, x, v, tres_1)
+                half_a = -chol_solve_eq(Linv_eq, inv_d, g_acc)
+                n2_ha = jnp.sum(half_a * half_a)
+                ga_ok = (n2_ha <= jnp.float32(0.375 * 0.375) * n2_v) & (n2_ha > jnp.float32(1e-14))
 
-                    def _eval_ga(__):
-                        v_ga = _clip_step(v + half_a, max_norm=1.25)
-                        x_ga = x + v_ga
-                        c_ga, tres_ga, sok_ga, fe_ga, cv_ga, cc_ga, cp_ga = _dispatch_eval_trial(
-                            stage, x_ga, w, stage_ctx
-                        )
-                        acc_ga = c_ga < c0_val
-                        return acc_ga, x_ga, c_ga, tres_ga, sok_ga, fe_ga, cv_ga, cc_ga, cp_ga, jnp.sum(v_ga * v_ga)
+                def _eval_ga(__):
+                    v_ga = _clip_step(v + half_a, al_b, tr_al_cur * jnp.float32(1.25))
+                    x_ga = x + v_ga
+                    c_ga, tres_ga, sok_ga, fe_ga, cv_ga, cc_ga, cp_ga, sr_ga = _dispatch_eval(stage, x_ga, w, mu, stage_ctx)
+                    acc_ga = c_ga < c0_val
+                    return acc_ga, x_ga, c_ga, tres_ga, sok_ga, fe_ga, cv_ga, cc_ga, cp_ga, sr_ga, jnp.sum(v_ga * v_ga)
 
-                    def _skip_ga(__):
-                        return jnp.bool_(False), x_1, c_1, tres_1, sok_1, fe_1, cv_1, cc_1, cp_1, n2_v
+                def _skip_ga(__):
+                    return jnp.bool_(False), x_1, c_1, tres_1, sok_1, fe_1, cv_1, cc_1, cp_1, sr_1, n2_v
 
-                    return jax.lax.cond(ga_ok, _eval_ga, _skip_ga, None)
+                return jax.lax.cond(ga_ok, _eval_ga, _skip_ga, None)
 
-                def _no_geodesic(_):
-                    return acc_1, x_1, c_1, tres_1, sok_1, fe_1, cv_1, cc_1, cp_1, n2_v
+            def _no_ga(_):
+                return acc_1, x_1, c_1, tres_1, sok_1, fe_1, cv_1, cc_1, cp_1, sr_1, n2_v
 
-                do_ga = (~acc_1) & (r_idx == 0) & can_chord
-                acc_step, x_s, c_s, tres_s, sok_s, fe_s, cv_s, cc_s, cp_s, n2_s = jax.lax.cond(
-                    do_ga, _try_geodesic, _no_geodesic, None
-                )
-            else:
-                acc_step, x_s, c_s, tres_s, sok_s, fe_s, cv_s, cc_s, cp_s, n2_s = (
-                    acc_1, x_1, c_1, tres_1, sok_1, fe_1, cv_1, cc_1, cp_1, n2_v
-                )
-            return acc_step, x_s, c_s, Linv_eq, inv_d, tres_s, sok_s, fe_s, cv_s, cc_s, cp_s, n2_s
-
-        if MAX_RETRIES == 0:
-            acc, x_s, c_s, Linv_eq, inv_d, tres_cur, sok_s, fe_cur, cv_cur, cc_cur, cp_cur, n2_cur = _solve_once(
-                l, jnp.int32(0)
+            acc, x_s, c_s, tres_cur, sok_s, fe_cur, cv_cur, cc_cur, cp_cur, sr_cur, n2_cur = jax.lax.cond(
+                (~acc_1) & can_chord, _try_ga, _no_ga, None
             )
-            l_try = jnp.where(acc, jnp.maximum(l * 0.4, 1e-3), jnp.minimum(l * 3.5, 20.0))
-            x_cur = jnp.where(acc, x_s, x)
-            c_cur = jnp.where(acc, c_s, c0_val)
-            sok_cur = acc & sok_s
         else:
-            def retry_cond(rc):
-                r_idx, acc_r, done = rc[0], rc[1], rc[2]
-                return (r_idx <= MAX_RETRIES) & (~acc_r) & (~done)
-
-            def retry_body(rc):
-                r_idx, _, _, lam_cur = rc[0], rc[1], rc[2], rc[3]
-                acc_step, x_s, c_s, Linv_eq, inv_d, tres_s, sok_s, fe_s, cv_s, cc_s, cp_s, n2_s = _solve_once(
-                    lam_cur, r_idx
-                )
-                lam_sat = lam_cur >= jnp.float32(19.99)
-                lam_next = jnp.where(
-                    acc_step,
-                    jnp.where(r_idx == 0, jnp.maximum(lam_cur * 0.4, 1e-3), jnp.maximum(lam_cur * 0.5, 1e-3)),
-                    jnp.minimum(lam_cur * jnp.float32(4.0), 20.0),
-                )
-                done_next = (~acc_step) & lam_sat
-                return (
-                    r_idx + jnp.int32(1),
-                    acc_step,
-                    done_next,
-                    lam_next,
-                    jnp.where(acc_step, x_s, x),
-                    jnp.where(acc_step, c_s, c0_val),
-                    Linv_eq,
-                    inv_d,
-                    tres_s,
-                    acc_step & sok_s,
-                    fe_s,
-                    cv_s,
-                    cc_s,
-                    cp_s,
-                    n2_s,
-                )
-
-            rc_init = (
-                jnp.int32(0),
-                jnp.bool_(False),
-                jnp.bool_(False),
-                l,
-                x,
-                c0_val,
-                jnp.zeros((230, 230), jnp.float32),
-                jnp.ones((230,), jnp.float32),
-                _dummy_trial_res(),
-                jnp.bool_(False),
-                jnp.float32(1e9),
-                jnp.float32(1e9),
-                jnp.float32(0.0),
-                jnp.float32(0.0),
-                jnp.float32(0.0),
+            acc, x_s, c_s, tres_cur, sok_s, fe_cur, cv_cur, cc_cur, cp_cur, sr_cur, n2_cur = (
+                acc_1, x_1, c_1, tres_1, sok_1, fe_1, cv_1, cc_1, cp_1, sr_1, n2_v
             )
-            rc_out = jax.lax.while_loop(retry_cond, retry_body, rc_init)
-            _, acc, _, l_try, x_cur, c_cur, Linv_eq, inv_d, tres_cur, sok_cur, fe_cur, cv_cur, cc_cur, cp_cur, n2_cur = rc_out
 
-        # 3. Contraction-gated Shamanskii Chord-LM substeps (dr0-consistent, 0.08ms gate skips non-contractive steps!)
+        l_try = jnp.where(acc, jnp.maximum(l * jnp.float32(0.42), jnp.float32(1e-3)), jnp.minimum(l * jnp.float32(3.5), jnp.float32(20.0)))
+        x_cur = jnp.where(acc, x_s, x)
+        c_cur = jnp.where(acc, c_s, c0_val)
+        sok_cur = acc & sok_s
+
+        # 3. Kantorovich contraction-gated Shamanskii Chord-LM substeps
         if M_CHORD > 0:
             def chord_cond(cc):
-                m_idx, cont = cc[0], cc[1]
-                return (m_idx < M_CHORD) & cont
+                return (cc[0] < M_CHORD) & cc[1]
 
             def chord_body(cc):
-                m_idx, _, xc, cost_c, tres_c, sok_c, fe_c, cv_c, cc_c, cp_c, n2_prev = cc
+                m_idx, _, xc, cost_c, tres_c, sok_c, fe_c, cv_c, cc_c, cp_c, sr_c, n2_prev = cc
                 g_j = _cached_grad_chord(J_cache, tres_c, xc)
-                dx_j = _clip_step(-chol_solve_eq(Linv_eq, inv_d, g_j))
+                dx_j = _clip_step(-chol_solve_eq(Linv_eq, inv_d, g_j), al_b, tr_al_cur)
                 n2_j = jnp.sum(dx_j * dx_j)
-                # Kantorovich contraction check (0.08ms!) — skip 1.6ms eval_trial when step is non-contractive!
                 try_ch = (n2_j <= contract2 * n2_prev) & (n2_j > jnp.float32(1e-12))
 
                 def _eval_ch(_):
                     x_n = xc + dx_j
-                    c_n, tres_n, sok_n, fe_n, cv_n, cc_n, cp_n = _dispatch_eval_trial(stage, x_n, w, stage_ctx)
+                    c_n, tres_n, sok_n, fe_n, cv_n, cc_n, cp_n, sr_n = _dispatch_eval(stage, x_n, w, mu, stage_ctx)
                     acc_n = c_n < cost_c
                     x_o = jnp.where(acc_n, x_n, xc)
                     c_o = jnp.where(acc_n, c_n, cost_c)
@@ -1226,23 +1381,24 @@ def run_lm_loop(x0, v4_0, surf16, surf24, surf30, req, max_steps=38, init_exact=
                     cv_o = jnp.where(acc_n, cv_n, cv_c)
                     cc_o = jnp.where(acc_n, cc_n, cc_c)
                     cp_o = jnp.where(acc_n, cp_n, cp_c)
+                    sr_o = jnp.where(acc_n, sr_n, sr_c)
                     cont_n = acc_n & (c_n < jnp.float32(0.85) * cost_c) & (~sok_n)
-                    return cont_n, x_o, c_o, tr_o, sok_o, fe_o, cv_o, cc_o, cp_o, n2_j
+                    return cont_n, x_o, c_o, tr_o, sok_o, fe_o, cv_o, cc_o, cp_o, sr_o, n2_j
 
                 def _skip_ch(_):
-                    return jnp.bool_(False), xc, cost_c, tres_c, sok_c, fe_c, cv_c, cc_c, cp_c, n2_prev
+                    return jnp.bool_(False), xc, cost_c, tres_c, sok_c, fe_c, cv_c, cc_c, cp_c, sr_c, n2_prev
 
-                cont_n, x_o, c_o, tr_o, sok_o, fe_o, cv_o, cc_o, cp_o, n2_o = jax.lax.cond(
+                cont_n, x_o, c_o, tr_o, sok_o, fe_o, cv_o, cc_o, cp_o, sr_o, n2_o = jax.lax.cond(
                     try_ch, _eval_ch, _skip_ch, None
                 )
-                return m_idx + jnp.int32(1), cont_n, x_o, c_o, tr_o, sok_o, fe_o, cv_o, cc_o, cp_o, n2_o
+                return m_idx + jnp.int32(1), cont_n, x_o, c_o, tr_o, sok_o, fe_o, cv_o, cc_o, cp_o, sr_o, n2_o
 
             start_chord = acc & (~sok_cur) & can_chord & (c_cur < jnp.float32(0.90) * c0_val)
-            cc_init = (jnp.int32(0), start_chord, x_cur, c_cur, tres_cur, sok_cur, fe_cur, cv_cur, cc_cur, cp_cur, n2_cur)
+            cc_init = (jnp.int32(0), start_chord, x_cur, c_cur, tres_cur, sok_cur, fe_cur, cv_cur, cc_cur, cp_cur, sr_cur, n2_cur)
             cc_out = jax.lax.while_loop(chord_cond, chord_body, cc_init)
-            _, _, x_try, _, _, stage_ok, fe_t, cv_t, cc_t, cp_t, _ = cc_out
+            _, _, x_try, _, _, stage_ok, fe_t, cv_t, cc_t, cp_t, sr_t, _ = cc_out
         else:
-            x_try, stage_ok, fe_t, cv_t, cc_t, cp_t = x_cur, sok_cur, fe_cur, cv_cur, cc_cur, cp_cur
+            x_try, stage_ok, fe_t, cv_t, cc_t, cp_t, sr_t = x_cur, sok_cur, fe_cur, cv_cur, cc_cur, cp_cur, sr_cur
 
         # 4. Adaptive stage promotion & zero-waste certified exit checking
         stalled = (~acc) & (l_try >= jnp.float32(10.0))
@@ -1250,42 +1406,67 @@ def run_lm_loop(x0, v4_0, surf16, surf24, surf30, req, max_steps=38, init_exact=
         end_s24 = (stage == 1) & (stage_ok | (k_stage >= s24_cap) | stalled)
         promote = end_s16 | end_s24
 
-        # Exact eval_metrics_30 / eval_cc_cp_30 runs ONLY when needed for certified exit or periodic s30 sync:
-        # In s16/s24, if promoting WITHOUT stage_ok, skip 6ms eval_metrics_30 and update w from free stage metrics!
         need_exact_chk = jax.lax.cond(
             stage == 0,
             lambda _: stage_ok,
             lambda _: jax.lax.cond(
                 stage == 1,
                 lambda __: stage_ok,
-                lambda __: stage_ok | ((k_stage % 4) == 3) | (k == max_steps - 1),
+                lambda __: stage_ok | ((k_stage % 4) == 3) | ((~acc) & (l >= jnp.float32(19.99))) | (k == max_steps - 1),
                 None,
             ),
             None,
         )
-        need_w_only = (promote & (~need_exact_chk)) | ((stage == 2) & (~need_exact_chk) & ((k_stage % 2) == 1))
+        need_w_only = (promote & (~need_exact_chk)) | ((stage == 2) & (~need_exact_chk))
 
         def do_exact_check(z):
             xt, lt = z
 
-            def _eval_s30_fast(__):
-                m_cc, m_cp = eval_cc_cp_30(xt, surf30)
-                return metrics_to_viol4(m_cc, m_cp, cv_t, fe_t, req)
+            def _eval_s30_fast(___):
+                m_cc, m_cp = eval_cc_cp_30(xt, mr_u, surf30)
+                return metrics_to_viol4(m_cc, m_cp, cv_t, fe_t, sr_t, req)
 
-            def _eval_full(__):
-                m_cc, m_cp, m_cv, m_fe = eval_metrics_30(xt, surf30)
-                return metrics_to_viol4(m_cc, m_cp, m_cv, m_fe, req)
+            def _eval_full(___):
+                m_cc, m_cp, m_cv, m_fe, m_sr = eval_metrics_30(xt, mr_u, surf30, surf_dual=surf30_dual)
+                return metrics_to_viol4(m_cc, m_cp, m_cv, m_fe, m_sr, req)
 
             v4_t = jax.lax.cond((stage == 2) & acc, _eval_s30_fast, _eval_full, None)
             vt = jnp.max(v4_t)
-            better = vt < bv
-            ok_step = vt < bv + 0.05
+            vr_t = jnp.max(v4_t - esc_margin)
+            vr_b = jnp.max(bv4 - esc_margin)
+            feas_t = vr_t <= jnp.float32(0.0)
+            feas_b = vr_b <= jnp.float32(0.0)
+            better = (feas_t & (~feas_b)) | (
+                (feas_t == feas_b) & ((vr_t < vr_b) | ((vr_t == vr_b) & (vt < bv)))
+            )
+            ok_nom = (vr_t < vr_b + jnp.float32(0.05)) | (vt < bv + jnp.float32(0.05))
+            ok_al = (vr_t < vr_b * jnp.float32(1.02) + jnp.float32(0.05)) | (
+                jnp.sum(jnp.maximum(jnp.float32(0.0), v4_t - al_target) ** 2)
+                < jnp.sum(jnp.maximum(jnp.float32(0.0), v4 - al_target) ** 2) * jnp.float32(0.98)
+            )
+            ok_step = (al_b & ok_al) | ((~al_b) & ok_nom)
             nbx = jnp.where(better, xt, bx)
             nbv = jnp.where(better, vt, bv)
+            nbv4 = jnp.where(better, v4_t, bv4)
             nx = jnp.where(ok_step, xt, bx)
-            nl_chk = jnp.where(ok_step, lt, jnp.minimum(l * 4.0, 20.0))
-            nv4 = jnp.where(ok_step, v4_t, v4)
-            nw = jnp.where(nv4 > 0.0, jnp.minimum(w * 1.4, 800.0), w)
+            nl_chk = jnp.where(ok_step, lt, jnp.minimum(l * jnp.float32(4.0), jnp.float32(20.0)))
+            nv4 = jnp.where(ok_step, v4_t, jnp.where(al_b, bv4, v4))
+
+            vr_al = jnp.maximum(jnp.float32(0.0), nv4 - al_target)
+            nmu_al = jnp.clip(
+                mu + jnp.float32(0.15) * jnp.minimum(vr_al, jnp.float32(0.25))
+                - jnp.where(vr_al <= 0.0, jnp.float32(0.025), jnp.float32(0.0)),
+                jnp.float32(0.0),
+                mu_max,
+            )
+            nmu = jnp.where(al_b, nmu_al, mu)
+            nw_nom = jnp.where(nv4 > 0.0, jnp.minimum(w * jnp.float32(1.4), jnp.float32(800.0)), w)
+            nw_al = jnp.where(
+                vr_al > 0.0,
+                jnp.minimum(w * jnp.float32(1.35), w_cap),
+                jnp.maximum(w * w_decay, w_floor),
+            )
+            nw = jnp.where(al_b, nw_al, nw_nom)
 
             nstage = jnp.where(promote, stage + jnp.int32(1), stage)
             nk_stage = jnp.where(promote, jnp.int32(0), k_stage + jnp.int32(1))
@@ -1294,153 +1475,185 @@ def run_lm_loop(x0, v4_0, surf16, surf24, surf30, req, max_steps=38, init_exact=
             fixed_pt = (
                 (stage == 2)
                 & (k_stage >= 1)
-                & ((~acc) | (vt >= bv + 0.05))
+                & ((~acc) | (~ok_step))
                 & (l >= jnp.float32(19.99))
                 & (jnp.max(jnp.abs(nw - w)) <= jnp.float32(0.0))
+                & (jnp.max(jnp.abs(nmu - mu)) <= jnp.float32(0.0))
                 & (jnp.max(jnp.abs(nx - x)) <= jnp.float32(0.0))
             )
-            nk = jnp.where(fixed_pt, jnp.int32(max_steps), k + jnp.int32(1))
-            return nx, nw, nl, nk, nstage, nk_stage, nbx, nbv, nv4
+            nk = jnp.where(fixed_pt, max_steps, k + jnp.int32(1))
+            return nx, nw, nmu, nl, nk, nstage, nk_stage, nbx, nbv, nv4, nbv4
 
         def skip_or_w_update(z):
             xt, lt = z
-            # Free 0ms weight escalation on intermediate s30 steps or non-ready stage promotions (never modifies bx/bv!)
-            v4_est = jnp.where(acc, metrics_to_viol4(cc_t, cp_t, cv_t, fe_t, req), v4)
-            nw = jnp.where(need_w_only & (v4_est > 0.0), jnp.minimum(w * 1.4, 800.0), w)
+            v4_est = jnp.where(acc, metrics_to_viol4(cc_t, cp_t, cv_t, fe_t, sr_t, req), v4)
+            vr_est = jnp.maximum(jnp.float32(0.0), v4_est - al_target)
+            nw_nom = jnp.where(need_w_only & (v4_est > 0.0), jnp.minimum(w * jnp.float32(1.4), jnp.float32(800.0)), w)
+            nw_al = jnp.where(
+                need_w_only,
+                jnp.where(vr_est > 0.0, jnp.minimum(w * jnp.float32(1.35), w_cap), jnp.maximum(w * w_decay, w_floor)),
+                w,
+            )
+            nw = jnp.where(al_b, nw_al, nw_nom)
+            nmu_est = jnp.clip(
+                mu + jnp.float32(0.12) * jnp.minimum(vr_est, jnp.float32(0.25))
+                - jnp.where(vr_est <= 0.0, jnp.float32(0.025), jnp.float32(0.0)),
+                jnp.float32(0.0),
+                mu_max,
+            )
+            nmu = jnp.where(al_b & need_w_only, nmu_est, mu)
             nstage = jnp.where(promote, stage + jnp.int32(1), stage)
             nk_stage = jnp.where(promote, jnp.int32(0), k_stage + jnp.int32(1))
             nl = jnp.where(promote, jnp.float32(0.03), lt)
-            return xt, nw, nl, k + jnp.int32(1), nstage, nk_stage, bx, bv, v4
+            return xt, nw, nmu, nl, k + jnp.int32(1), nstage, nk_stage, bx, bv, v4, bv4
 
         return jax.lax.cond(need_exact_chk, do_exact_check, skip_or_w_update, (x_try, l_try))
 
-    init = (x0, wt, lam_init, jnp.int32(0), jnp.int32(0), jnp.int32(0), x0, bv0, v4_0)
+    init = (x_init, w_init, jnp.zeros(4, jnp.float32), lam0, jnp.int32(0), start_stage, jnp.int32(0), x_init, bv0, v4_init, bv4_0)
     out = jax.lax.while_loop(cond, body, init)
-    return out[6], out[7]
-
-
-_bases_bs40 = base.precompute_bases(5, 9, n_modes=15, n_pts=40, n_th=4, n_ze=4, nfp=3)
-_B_BS40 = jnp.asarray(_bases_bs40[0], jnp.float32)
-_DB_BS40_DT = jnp.asarray(_bases_bs40[1], jnp.float32) * jnp.float32(2.0 * np.pi / 40)
-
-
-def _eval_fe_only(xv, surf):
-    cm = xv[:225].reshape(5, 3, 15)
-    ci = xv[225:] * 1e5
-    return jnp.max(jnp.abs(_biotsavart_fe_sgemm(cm, ci, _B_BS40, _DB_BS40_DT, surf)))
+    return out[7], out[8], out[10]
 
 
 def solve_full(b_rcos, b_zsin, reqs, nfp, ncoils):
-    R0 = jnp.maximum(jnp.abs(b_rcos[0, 4]), 0.1)
+    R0 = jnp.maximum(jnp.abs(b_rcos[0, 4]), jnp.float32(0.1))
     rc_n, zs_n = (b_rcos / R0).reshape(45), (b_zsin / R0).reshape(45)
-    cx, cy, cz, cur = forward_v9(v20_p, b_rcos, b_zsin, reqs)
-    x0 = jnp.concatenate([(jnp.stack([cx, cy, cz], axis=1) / R0).reshape(225), cur / (1e5 * R0)])
+    # Clamp OOD requirements strictly for forward_v9 (e.g. req_cv=3151, req_cp=0.015 on loose full split),
+    # while keeping exact unmodified reqs[:4] for all LM physics and certification gates!
+    reqs_nn = jnp.array([
+        jnp.clip(reqs[0], jnp.float32(0.25), jnp.float32(1.5)),
+        jnp.clip(reqs[1], jnp.float32(0.25), jnp.float32(1.8)),
+        jnp.clip(reqs[2], jnp.float32(1.0), jnp.float32(8.0)),
+        jnp.clip(reqs[3], jnp.float32(0.004), jnp.float32(0.50)),
+    ], jnp.float32)
+    cx, cy, cz, cur = forward_v9(v20_p, b_rcos, b_zsin, reqs_nn)
+    x0 = jnp.concatenate([(jnp.stack([cx, cy, cz], axis=1) / R0).reshape(225), cur / (jnp.float32(1e5) * R0)])
 
-    # Two-tier ultra-fast Stage-0 exit (100% preserved):
+    # Two-tier ultra-fast Stage-0 exit (Tier-0A 16x16 P32 ~2ms -> Tier-0B DESC-aligned 40x21+40x20 P64)
     surf16 = eval_surf_16(rc_n, zs_n)
-    c16, p16, v16, f16 = eval_metrics_16(x0, surf16)
+    mr_u = surf16[24]
+    c16, p16, v16, f16, sr16 = eval_metrics_16(x0, mr_u, surf16)
+    cc_eff, cp_eff = _effective_geom_reqs(reqs)
     ok0_fast = (
-        (c16 >= reqs[0] * 1.06)
-        & (p16 >= reqs[1] * 1.06)
-        & (v16 <= reqs[2] * 0.86)
-        & (f16 <= reqs[3] * 0.80)
+        (reqs[0] >= jnp.float32(0.20))
+        & (reqs[1] >= jnp.float32(0.20))
+        & (c16 >= cc_eff * jnp.float32(1.08))
+        & (p16 >= cp_eff * jnp.float32(1.08))
+        & (v16 <= reqs[2] * jnp.float32(0.86))
+        & (f16 <= reqs[3] * jnp.float32(0.76))
+        & (sr16 >= jnp.float32(0.22))
     )
     maybe_ok0 = (
-        (c16 >= reqs[0] * 0.96)
-        & (p16 >= reqs[1] * 0.96)
-        & (v16 <= reqs[2] * 1.04)
-        & (f16 <= reqs[3] * 1.04)
+        (c16 >= cc_eff * jnp.float32(0.94))
+        & (p16 >= cp_eff * jnp.float32(0.94))
+        & (v16 <= reqs[2] * jnp.float32(1.05))
+        & (f16 <= reqs[3] * jnp.float32(1.08))
+        & (sr16 >= jnp.float32(0.18))
+    )
+    # Generalized 16x16 seed-basin router: route severely trapped neural seeds (e.g. D22XNZyN)
+    # to smooth_offset_init(1.25) on att==0 while preserving x0 on att==1 and s145 on att==2.
+    trapped_x0 = (
+        (c16 < cc_eff * jnp.float32(0.78))
+        | (p16 < cp_eff * jnp.float32(0.75))
+        | (v16 > reqs[2] * jnp.float32(2.0))
+        | (sr16 < jnp.float32(0.14))
     )
 
     def check_tier0b_or_fb(_):
         surf30 = eval_surf_30(rc_n, zs_n)
-        severe_cc0 = ((reqs[0] * 1.04 - c16) / reqs[0]) > jnp.float32(0.20)
+        surf30_dual = eval_surf_30_dual(rc_n, zs_n)
 
         def _ev_x0(__):
-            mc, mp, mv, mf = eval_metrics_30(x0, surf30)
-            return mc, mp, mv, mf, metrics_to_viol4(mc, mp, mv, mf, reqs)
+            mc, mp, mv, mf, msr = eval_metrics_30(x0, mr_u, surf30, surf_dual=surf30_dual)
+            return mc, mp, mv, mf, msr, metrics_to_viol4(mc, mp, mv, mf, msr, reqs)
 
         def _skip_x0(__):
             z = jnp.float32(0.0)
-            return z, z, z, z, metrics_to_viol4(c16, p16, v16, f16, reqs)
+            return z, z, z, z, z, metrics_to_viol4(c16, p16, v16, f16, sr16, reqs)
 
-        # Only spend 6ms eval_metrics_30(x0) when Tier-0B (maybe_ok0) can actually exit!
-        m_cc0, m_cp0, m_cv0, m_fe0, v4_x0 = jax.lax.cond(maybe_ok0, _ev_x0, _skip_x0, None)
-        ok0_exact = maybe_ok0 & metrics_ok_x0(m_cc0, m_cp0, m_cv0, m_fe0, reqs)
+        m_cc0, m_cp0, m_cv0, m_fe0, m_sr0, v4_x0 = jax.lax.cond(maybe_ok0, _ev_x0, _skip_x0, None)
+        ok0_exact = maybe_ok0 & metrics_ok_x0(m_cc0, m_cp0, m_cv0, m_fe0, m_sr0, reqs)
 
         def run_fallback(__):
             surf24 = eval_surf_24(rc_n, zs_n)
+            req_init = reqs.at[1].set(cp_eff)
 
-            def get_seed_and_v4(att):
-                def s_x0(___):
-                    return x0, v4_x0
+            def mk_off(dm):
+                cm, cu, _, _, _ = smooth_offset_init(b_rcos, b_zsin, req_init, d_mult=dm)
+                return jnp.concatenate([cm.reshape(225), cu / jnp.float32(1e5)]).astype(jnp.float32)
 
-                def s125(___):
-                    cm, cu, _, _, _ = smooth_offset_init(b_rcos, b_zsin, reqs, d_mult=1.25)
-                    xs = jnp.concatenate([cm.reshape(225), cu / 1e5])
-                    return xs, jnp.array([50.0, 0.0, 0.0, 0.0], jnp.float32)
-
-                def s145(___):
-                    cm, cu, _, _, _ = smooth_offset_init(b_rcos, b_zsin, reqs, d_mult=1.45)
-                    xs = jnp.concatenate([cm.reshape(225), cu / 1e5])
-                    return xs, jnp.array([50.0, 0.0, 0.0, 0.0], jnp.float32)
-
-                first_is_125 = (att == 0) & severe_cc0
-                second_is_x0 = (att == 1) & severe_cc0
-                use_x0 = ((att == 0) & (~severe_cc0)) | second_is_x0
-                use_125 = first_is_125 | ((att == 1) & (~severe_cc0))
-                return jax.lax.cond(use_x0, s_x0, lambda ___: jax.lax.cond(use_125, s125, s145, None), None)
-
+            # att 0..2: fast nominal LM (x0 / s125 / s145); att 3..4: tail AL-LM ONLY if att 0..2 fail (0ms overhead on n=60!)
             def att_cond(c):
-                xb, bvb, att = c
-                return (att < 3) & ((att == 0) | (bvb > 0.015))
+                return (c[2] < 5) & ((c[2] == 0) | ((c[2] < 3) & (c[4] > jnp.float32(0.0))) | ((c[2] >= 3) & (c[3] > jnp.float32(0.0))))
 
             def att_body(c):
-                xb, bvb, att = c
-                xs, v4_s = get_seed_and_v4(att)
-                xt, bvt = run_lm_loop(xs, v4_s, surf16, surf24, surf30, reqs, max_steps=38)
-                better = bvt < bvb
-                return (jnp.where(better, xt, xb), jnp.where(better, bvt, bvb), att + 1)
+                xb, bvb, att, bvr, bvs, bv4_b = c
+                use_x0 = ((att == 0) & (~trapped_x0)) | ((att == 1) & trapped_x0)
+                use_125 = ((att == 0) & trapped_x0) | ((att == 1) & (~trapped_x0)) | (att == 4)
+                use_145 = (att == 2)
+                xs = jax.lax.cond(
+                    use_x0,
+                    lambda ___: x0,
+                    lambda ___: jax.lax.cond(
+                        use_125,
+                        lambda ____: mk_off(1.25),
+                        lambda ____: jax.lax.cond(use_145, lambda _____: mk_off(1.45), lambda _____: xb, None),
+                        None,
+                    ),
+                    None,
+                )
+                v4_s = jax.lax.cond(
+                    use_x0,
+                    lambda ___: v4_x0,
+                    lambda ___: jax.lax.cond(
+                        att == 3,
+                        lambda ____: bv4_b,
+                        lambda ____: jnp.array([50.0, 0.0, 0.0, 0.0], jnp.float32),
+                        None,
+                    ),
+                    None,
+                )
+                init_exact_f = jnp.where((att == 3) | (use_x0 & maybe_ok0), jnp.float32(1.0), jnp.float32(0.0))
+                mode = jnp.where(att < 3, jnp.int32(0), jnp.where(att == 3, jnp.int32(1), jnp.int32(2)))
+                start_stage = jnp.where(att == 3, jnp.int32(2), jnp.int32(0))
+                lam0 = jnp.where(use_125 | use_145, jnp.float32(0.28), jnp.float32(0.05))
+                xt, bvt, bv4_t = run_lm_loop(
+                    xs, v4_s, surf16, surf24, surf30, surf30_dual, mr_u, reqs, mode, start_stage, lam0, init_exact_f
+                )
+                vrt = jnp.max(bv4_t - esc_margin).astype(jnp.float32)
+                vst = jnp.max(bv4_t - att_stop).astype(jnp.float32)
+                feas_t = vrt <= jnp.float32(0.0)
+                feas_b = bvr <= jnp.float32(0.0)
+                better = (feas_t & (~feas_b)) | (
+                    (feas_t == feas_b) & ((vrt < bvr) | ((vrt == bvr) & (bvt < bvb)))
+                )
+                return (
+                    jnp.where(better, xt, xb),
+                    jnp.where(better, bvt, bvb),
+                    att + jnp.int32(1),
+                    jnp.where(better, vrt, bvr),
+                    jnp.where(better, vst, bvs),
+                    jnp.where(better, bv4_t, bv4_b),
+                )
 
-            out = jax.lax.while_loop(att_cond, att_body, (x0, jnp.float32(1e9), jnp.int32(0)))
-            x_cand = out[0]
-
-            # Post-exit staggered dual-grid anti-aliasing guard + 36x36 polish (100% preserved)
-            surf30_dual = eval_surf_30_dual(rc_n, zs_n)
-            fe_dual = _eval_fe_only(x_cand, surf30_dual)
-
-            def _polish_36(___):
-                surf36 = eval_surf_36(rc_n, zs_n)
-
-                def _pcond(c):
-                    return (c[3] < 3) & (~c[4])
-
-                def _pbody(c):
-                    xp, wp, lp, i, _ = c
-                    xn, wn, ln, sok = _s36_step_fn(xp, wp, lp, surf36, reqs)
-                    return xn, wn, ln, i + jnp.int32(1), sok
-
-                x_pol = jax.lax.while_loop(_pcond, _pbody, (x_cand, wt, jnp.float32(0.03), jnp.int32(0), jnp.bool_(False)))[0]
-                m_cc_p, m_cp_p, m_cv_p, m_fe_p = eval_metrics_30(x_pol, surf30)
-                fe_d2 = _eval_fe_only(x_pol, surf30_dual)
-                geom_ok = (m_cc_p >= reqs[0] * 1.02) & (m_cp_p >= reqs[1] * 1.02) & (m_cv_p <= reqs[2] * 0.94)
-                fe_better = jnp.maximum(m_fe_p, fe_d2) < fe_dual
-                return jnp.where(geom_ok & fe_better, x_pol, x_cand)
-
-            return jax.lax.cond(fe_dual > reqs[3] * 0.90, _polish_36, lambda ___: x_cand, None)
+            out = jax.lax.while_loop(
+                att_cond,
+                att_body,
+                (x0, jnp.float32(1e9), jnp.int32(0), jnp.float32(1e9), jnp.float32(1e9), v4_x0),
+            )
+            return out[0]
 
         return jax.lax.cond(ok0_exact, lambda __: x0, run_fallback, None)
 
     xf = jax.lax.cond(ok0_fast, lambda _: x0, check_tier0b_or_fb, None)
     cm_f = xf[:225].reshape(5, 3, 15) * R0
-    cur_f = xf[225:] * 1e5 * R0
+    cur_f = xf[225:] * jnp.float32(1e5) * R0
     return cm_f[:, 0, :], cm_f[:, 1, :], cm_f[:, 2, :], cur_f
 
 
 def export_onnx(out_path: str) -> str:
     print(
-        f"Tracing to_onnx (ckpt={_loaded_ckpt}, K_FE={K_FE}, P_ARC={P_ARC}, "
-        f"M_CHORD={M_CHORD}, GA={USE_GA}, RET={MAX_RETRIES})...",
+        f"Tracing fresh_lm_fixed A3 (ckpt={_loaded_ckpt}, K_FE={K_FE}/{K_FE_MID}/{K_FE_ZERO}, "
+        f"K_CC={K_CC1}/{K_CC2}, P_ARC={P_ARC}, M_CHORD={M_CHORD}, GA={USE_GA})...",
         flush=True,
     )
     m = to_onnx(
@@ -1513,11 +1726,12 @@ def export_onnx(out_path: str) -> str:
 
     fix_reduces(m.graph, {i.name: i for i in m.graph.initializer})
 
-    # Lexical-scoped unused-initializer pruning (eliminates ORT warnings & protobuf bloat)
+    # Hardened lexical-scoped unused-initializer pruning (tracks nested sg.output)
     def prune_unused_inits(g):
         used = set(o.name for o in g.output)
 
         def collect_used(sg):
+            used.update(o.name for o in sg.output)
             for n in sg.node:
                 used.update(n.input)
                 for attr in n.attribute:
@@ -1541,7 +1755,7 @@ def export_onnx(out_path: str) -> str:
 
     prune_unused_inits(m.graph)
 
-    # Compact long hierarchical SSA/node names inside nested If/Loop subgraphs (0% semantic change, ~20 MB smaller)
+    # Scope-safe single-pass topological SSA & node name compaction (0% semantic change)
     def compact_onnx_names(model):
         tid = [0]
         nid = [0]
@@ -1572,26 +1786,23 @@ def export_onnx(out_path: str) -> str:
                     lmap[init.name] = init.name if (is_root and init.name in keep) else new_t()
                     init.name = lmap[init.name]
             for node in g.node:
-                for out_name in node.output:
-                    if out_name:
-                        if is_root and out_name in keep:
-                            lmap[out_name] = out_name
-                        elif out_name not in lmap:
-                            lmap[out_name] = new_t()
-            for node in g.node:
                 node.name = new_n()
                 for i, inp_name in enumerate(node.input):
                     if inp_name in lmap:
                         node.input[i] = lmap[inp_name]
-                for i, out_name in enumerate(node.output):
-                    if out_name in lmap:
-                        node.output[i] = lmap[out_name]
                 for attr in node.attribute:
                     if attr.type == onnx.AttributeProto.GRAPH:
                         rewrite(attr.g, lmap, is_root=False)
                     elif attr.type == onnx.AttributeProto.GRAPHS:
                         for sg in attr.graphs:
                             rewrite(sg, lmap, is_root=False)
+                for i, out_name in enumerate(node.output):
+                    if out_name:
+                        if is_root and out_name in keep:
+                            lmap[out_name] = out_name
+                        else:
+                            lmap[out_name] = new_t()
+                        node.output[i] = lmap[out_name]
             for out in g.output:
                 if out.name in lmap:
                     out.name = lmap[out.name]
