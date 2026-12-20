@@ -39,7 +39,7 @@ os.environ["OMP_NUM_THREADS"] = "1"
 os.environ["OPENBLAS_NUM_THREADS"] = "1"
 os.environ["MKL_NUM_THREADS"] = "1"
 os.environ["NUMEXPR_NUM_THREADS"] = "1"
-os.environ["JAX_PLATFORMS"] = "cpu"
+os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
 
 MAX_ONNX_BYTES = 50 * 1024 * 1024
 STRATA = ("loose", "medium", "tight")
@@ -351,6 +351,12 @@ def main() -> int:
     parser.add_argument("--n", type=int, default=20, help="Instances per stratum (0 = full split)")
     parser.add_argument("--repeats", type=int, default=1, help="Timing repeats per stratum")
     parser.add_argument("--cpus", type=int, default=1, help="Dedicated leased CPU cores for ORT inference (0 = host)")
+    parser.add_argument(
+        "--desc-device",
+        choices=("cpu", "gpu", "auto"),
+        default="cpu",
+        help="Device for JAX/DESC physics scoring (ORT inference is ALWAYS pinned CPUExecutionProvider)",
+    )
     parser.add_argument("--deadline-s", type=float, default=-1.0, help="<0 uses official EVAL_TIMEOUT=14400s; 0 disables")
     parser.add_argument("--anchor", type=str, default="", help="Optional anchor .onnx for cross-VM speed normalization")
     parser.add_argument("--cache-dir", type=str, default="")
@@ -363,6 +369,13 @@ def main() -> int:
         print(f"ONNX file not found: {onnx_path}", file=sys.stderr)
         return 2
 
+    if args.desc_device == "cpu":
+        os.environ["JAX_PLATFORMS"] = "cpu"
+    elif args.desc_device == "gpu":
+        os.environ["JAX_PLATFORMS"] = "cuda"
+    else:
+        os.environ.pop("JAX_PLATFORMS", None)
+
     requested_tracks = ["fixed_shape", "variable_shape"] if args.track == "both" else [args.track]
 
     result: dict = {
@@ -372,6 +385,8 @@ def main() -> int:
         "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "host": socket.gethostname(),
         "requested_cpus": args.cpus,
+        "desc_device": args.desc_device,
+        "jax_devices": None,
         "leased_cores": None,
         "split": args.split,
         "n_per_stratum": args.n,
@@ -419,10 +434,12 @@ def main() -> int:
             onnx.checker.check_model(str(onnx_path))
         result["hard_gates_passed"] = len(result["gate_failures"]) == 0
     else:
+        import jax
         import numpy as np
         from coilstellaration import data_utils
         from leaderboard.src.backend import config, onnx_model
 
+        result["jax_devices"] = [str(d) for d in jax.devices()]
         result["bench_version"] = config.BENCH_VERSION
         result["dataset_revision"] = getattr(data_utils, "COILSTELLARATION_REPO_REVISION", None)
 
