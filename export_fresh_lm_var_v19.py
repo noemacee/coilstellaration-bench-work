@@ -14,7 +14,7 @@ from train_coil_equiv_var import N_MAX, forward_var
 from test_fresh_lm_var import coil_basis, smooth_offset_init_var
 
 # ---- Active-row compression & Shamanskii-Geodesic LM parameters ----
-K_FE = int(os.environ.get("PROXIMA_VAR_K_FE", "192"))
+K_FE = int(os.environ.get("PROXIMA_VAR_K_FE", "240"))
 K_FE_MID = int(os.environ.get("PROXIMA_VAR_K_FE_MID", "64"))
 K_FE_ZERO = int(os.environ.get("PROXIMA_VAR_K_FE_ZERO", "24"))
 K_CC1 = int(os.environ.get("PROXIMA_VAR_K_CC1", "64"))
@@ -740,7 +740,7 @@ def make_stage_components_var(
         s_cc = jnp.where(al_b, s_cc_al, jnp.float32(1.0))
         sc2_w = jnp.where(al_b, jnp.float32(1.0), jnp.float32(0.5))
 
-        fe_thr = jnp.where(al_b, thr_base[0] - mu[0], jnp.float32(0.55))
+        fe_thr = jnp.where(al_b, thr_base[0] - mu[0], jnp.float32(0.50))
         cc_thr = jnp.where(al_b, thr_base[1] + mu[1], jnp.float32(1.13))
         cp_thr = jnp.where(al_b, thr_base[2] + mu[2], jnp.float32(1.12))
         cv_thr = jnp.where(al_b, thr_base[3] - mu[3], jnp.float32(0.88))
@@ -1358,7 +1358,7 @@ mu_max = jnp.array([0.16, 0.10, 0.10, 0.10], jnp.float32)
 thr_al = jnp.array([0.74, 1.065, 1.065, 0.925], jnp.float32)
 thr_wp1 = jnp.array([0.80, 1.050, 1.050, 0.940], jnp.float32)
 # Margins strictly inside feasibility on exact DESC-aligned 1640-pt (40x21+40x20, P_bs=64) + bidir cp + P_cc=224 midpoint + P_cv=336 + cusp guard:
-esc_margin = jnp.array([0.140, 0.070, 0.080, 0.090], jnp.float32)  # fe<=0.980 (2.0% DESC cushion), cc>=1.01, cp>=1.01, cv<=0.99
+esc_margin = jnp.array([0.135, 0.070, 0.080, 0.090], jnp.float32)  # fe<=0.975 (2.5% DESC cushion), cc>=1.01, cp>=1.01, cv<=0.99
 al_target = jnp.array([0.115, 0.055, 0.060, 0.065], jnp.float32)   # fe<=0.955, cc>=1.025, cp>=1.030, cv<=0.965
 att_stop = jnp.array([0.095, 0.045, 0.050, 0.050], jnp.float32)
 in_stop_nom = jnp.array([0.080, 0.035, 0.040, 0.040], jnp.float32)
