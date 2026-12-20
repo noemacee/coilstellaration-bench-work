@@ -14,7 +14,7 @@ from train_coil_equiv_var import N_MAX, forward_var
 from test_fresh_lm_var import coil_basis, smooth_offset_init_var
 
 # ---- Active-row compression & Shamanskii-Geodesic LM parameters ----
-K_FE = int(os.environ.get("PROXIMA_VAR_K_FE", "160"))
+K_FE = int(os.environ.get("PROXIMA_VAR_K_FE", "240"))
 K_CC1 = int(os.environ.get("PROXIMA_VAR_K_CC1", "64"))
 K_CC2 = int(os.environ.get("PROXIMA_VAR_K_CC2", "48"))
 K_CP = int(os.environ.get("PROXIMA_VAR_K_CP", "64"))
@@ -27,7 +27,7 @@ S16_MAX_STEPS = int(os.environ.get("PROXIMA_VAR_S16_MAX", "5"))
 S24_MAX_STEPS = int(os.environ.get("PROXIMA_VAR_S24_MAX", "4"))
 S16_OFF_STEPS = int(os.environ.get("PROXIMA_VAR_S16_OFF", "7"))
 S24_OFF_STEPS = int(os.environ.get("PROXIMA_VAR_S24_OFF", "5"))
-MAX_P_CC = 112
+MAX_P_CC = 160
 MAX_S = 900
 
 
@@ -190,13 +190,13 @@ def chol_solve_eq(Linv_eq, inv_d, b):
 
 
 def _effective_geom_reqs(reqs):
-    """Smooth absolute clearance floor for ultra-small req_cp/req_cc (< 0.25).
+    """Smooth absolute clearance floor for ultra-small req_cp/req_cc (< 0.28).
 
-    M=9,N=10 DESC equilibrium surfaces can bulge up to ~0.078*a beyond the (5,9) input boundary.
-    Strictly 0.0 when req >= 0.25 (zero perturbation on medium/tight strata).
+    M=9,N=10 DESC equilibrium surfaces can bulge up to ~0.14-0.16*a beyond the (5,9) input boundary.
+    Strictly 0.0 when req >= 0.28 (zero perturbation on medium/tight strata).
     """
-    cp_bulge = jnp.float32(0.10) * jnp.clip((jnp.float32(0.25) - reqs[1]) / jnp.float32(0.20), 0.0, 1.0)
-    cc_bulge = jnp.float32(0.035) * jnp.clip((jnp.float32(0.25) - reqs[0]) / jnp.float32(0.20), 0.0, 1.0)
+    cp_bulge = jnp.float32(0.22) * jnp.clip((jnp.float32(0.28) - reqs[1]) / jnp.float32(0.23), 0.0, 1.0)
+    cc_bulge = jnp.float32(0.05) * jnp.clip((jnp.float32(0.28) - reqs[0]) / jnp.float32(0.23), 0.0, 1.0)
     cc_eff = jnp.maximum(reqs[0], jnp.float32(1e-3)) + cc_bulge
     cp_eff = jnp.maximum(reqs[1], jnp.float32(1e-3)) + cp_bulge
     return cc_eff, cp_eff
@@ -486,14 +486,83 @@ def metrics_ok_x0_var(min_cc, min_cp, max_cv, max_fe, min_spd_rat, reqs):
     )
 
 
-def make_metrics_checker_b(s_b, n_b, n_th, n_ze, P_bs, P_cc, P_cv):
-    """Exact full-resolution metrics evaluator (primal+dual SGEMM BS, bidir cp, bidir cc, dense cv + cusp)."""
+def closest_cp_cc_top1_c2f(cc0x, cc0y, cc0z, apx, apy, apz, valid_sc, neg_S_pts, s_b, n_b, P_cc, c_i_idx, sc_ids, row_sc_off, half_s2, stride=4):
+    """Fast 2-stage Top-2-coil c2f nearest-neighbor search for high-res eval_cc_cp (bidir cp + Top-1 cc)."""
+    if stride <= 1:
+        same_c0 = jnp.arange(n_b)[:, None, None, None] == jnp.arange(n_b)[None, None, :, None]
+        return closest_cp_cc_top1(cc0x, cc0y, cc0z, apx, apy, apz, valid_sc, neg_S_pts, s_b, n_b, P_cc, same_c0, c_i_idx, half_s2=half_s2)
+    P_c = P_cc // stride
+    N_C0 = n_b * P_cc
+    S_C = s_b * n_b
+    M_cc = S_C * P_cc
+    M_c = S_C * P_c
+    S = neg_S_pts.shape[0]
+
+    apx_sc, apy_sc, apz_sc = apx.reshape(S_C, P_cc), apy.reshape(S_C, P_cc), apz.reshape(S_C, P_cc)
+    apx_1, apy_1, apz_1 = apx_sc.reshape(M_cc), apy_sc.reshape(M_cc), apz_sc.reshape(M_cc)
+    v_sc_1 = valid_sc.reshape(S_C)
+    v_c_1 = jnp.broadcast_to(v_sc_1[:, None], (S_C, P_c)).reshape(M_c)
+
+    apx_c = jnp.where(v_c_1, apx_sc[:, ::stride].reshape(M_c), jnp.float32(0.0))
+    apy_c = jnp.where(v_c_1, apy_sc[:, ::stride].reshape(M_c), jnp.float32(0.0))
+    apz_c = jnp.where(v_c_1, apz_sc[:, ::stride].reshape(M_c), jnp.float32(0.0))
+    Ac_T = jnp.stack([apx_c, apy_c, apz_c], axis=0)
+    ha2_c = jnp.where(v_c_1, jnp.float32(0.5) * (apx_c * apx_c + apy_c * apy_c + apz_c * apz_c), jnp.float32(1e9))
+
+    half_w = stride - 1
+    offs = jnp.arange(-half_w, half_w + 1, dtype=jnp.int32)
+    W = offs.shape[0]
+
+    # cp s->c: Top-2 valid coils x W fine points
+    sc_cp = (neg_S_pts @ Ac_T + ha2_c[None, :]).reshape(S, S_C, P_c)
+    q_cp_pc = jnp.argmin(sc_cp, axis=-1)
+    d_cp_pc = jnp.where(v_sc_1[None, :], jnp.min(sc_cp, axis=-1), jnp.float32(1e9))
+    _, c_cp_top2 = jax.lax.top_k(-d_cp_pc, 2)
+    q_cp_top2 = jnp.take_along_axis(q_cp_pc, c_cp_top2, axis=-1)
+    cp_coils = jnp.repeat(c_cp_top2, W, axis=1)
+    cp_qs = (((q_cp_top2 * stride)[:, :, None] + offs[None, None, :]) % P_cc).reshape(S, 2 * W)
+    cx_f, cy_f, cz_f = apx_sc[cp_coils, cp_qs], apy_sc[cp_coils, cp_qs], apz_sc[cp_coils, cp_qs]
+    d2_cp = (cx_f + neg_S_pts[:, 0:1]) ** 2 + (cy_f + neg_S_pts[:, 1:2]) ** 2 + (cz_f + neg_S_pts[:, 2:3]) ** 2
+    d2_cp = jnp.where(v_sc_1[cp_coils], d2_cp, jnp.float32(1e9))
+    best_cp = jnp.argmin(d2_cp, axis=1)
+    idx_cp = jnp.take_along_axis(cp_coils, best_cp[:, None], axis=1)[:, 0] * P_cc + jnp.take_along_axis(cp_qs, best_cp[:, None], axis=1)[:, 0]
+
+    # cp c->s: exact primary coil points to surface (~0.2ms)
+    c0x_1, c0y_1, c0z_1 = cc0x.reshape(N_C0), cc0y.reshape(N_C0), cc0z.reshape(N_C0)
+    C0_T = jnp.stack([c0x_1, c0y_1, c0z_1], axis=0)
+    idx_s_for_c = jnp.argmin(neg_S_pts @ C0_T + half_s2[:, None], axis=0)
+
+    # cc: Top-2 distinct valid non-self coils x W fine points -> exact nearest vertex idx_j
+    neg_C0 = jnp.stack([-c0x_1, -c0y_1, -c0z_1], axis=1)
+    sc_cc = (neg_C0 @ Ac_T + ha2_c[None, :]).reshape(N_C0, S_C, P_c)
+    q_cc_pc = jnp.argmin(sc_cc, axis=-1)
+    valid_sc_pair = v_sc_1[None, :] & (sc_ids != c_i_idx[:, None])
+    d_cc_pc = jnp.where(valid_sc_pair, jnp.min(sc_cc, axis=-1), jnp.float32(1e9))
+    _, c_cc_top2 = jax.lax.top_k(-d_cc_pc, 2)  # (N_C0, 2)
+    q_cc_top2 = jnp.take_along_axis(q_cc_pc, c_cc_top2, axis=-1)
+    cc_coils = jnp.repeat(c_cc_top2, W, axis=1)
+    cc_qs = (((q_cc_top2 * stride)[:, :, None] + offs[None, None, :]) % P_cc).reshape(N_C0, 2 * W)
+    ax_f, ay_f, az_f = apx_sc[cc_coils, cc_qs], apy_sc[cc_coils, cc_qs], apz_sc[cc_coils, cc_qs]
+    d2_cc = (ax_f - c0x_1[:, None]) ** 2 + (ay_f - c0y_1[:, None]) ** 2 + (az_f - c0z_1[:, None]) ** 2
+    valid_cand = v_sc_1[cc_coils] & (cc_coils != c_i_idx[:, None])
+    d2_cc = jnp.where(valid_cand, d2_cc, jnp.float32(1e9))
+    best_cc = jnp.argmin(d2_cc, axis=1)
+    idx_j = jnp.take_along_axis(cc_coils, best_cc[:, None], axis=1)[:, 0] * P_cc + jnp.take_along_axis(cc_qs, best_cc[:, None], axis=1)[:, 0]
+    return idx_cp, idx_j, apx_1, apy_1, apz_1, c0x_1, c0y_1, c0z_1, idx_s_for_c
+
+
+def make_metrics_checker_b(s_b, n_b, n_th, n_ze, P_bs, P_cc, P_cv, c2f_stride=1):
+    """Exact full-resolution metrics evaluator (primal+dual SGEMM BS, bidir cp, midpoint bidir cc, dense cv + cusp)."""
     B_bs, dB_bs, _, dt_bs = coil_basis(P_bs)
     dB_bs_dt = dB_bs * dt_bs
     B_cc, _, _, _ = coil_basis(P_cc)
     _, dB_cv, d2B_cv, _ = coil_basis(P_cv)
-    same_c0 = jnp.arange(n_b)[:, None, None, None] == jnp.arange(n_b)[None, None, :, None]
+    S_C = s_b * n_b
+    N_C0 = n_b * P_cc
     c_i_idx = jnp.repeat(jnp.arange(n_b, dtype=jnp.int32), P_cc)
+    sc_ids = jnp.arange(S_C, dtype=jnp.int32)[None, :]
+    row_sc_off = jnp.arange(N_C0, dtype=jnp.int32) * S_C
+    nxt_p = (jnp.arange(P_cc, dtype=jnp.int32) + 1) % P_cc
 
     def eval_cc_cp(x, mr_unit, surf_geom, sym_ctx):
         cm = x[:n_b * 45].reshape(n_b, 3, 15)
@@ -508,8 +577,8 @@ def make_metrics_checker_b(s_b, n_b, n_th, n_ze, P_bs, P_cc, P_cv):
         apy = R_sym[:, 1, 0, None, None] * cc0x + R_sym[:, 1, 1, None, None] * cc0y
         apz = R_sym[:, 2, 2, None, None] * cc0z
         half_s2 = jnp.float32(0.5) * (sx1 * sx1 + sy1 * sy1 + sz1 * sz1)
-        idx_cp, idx_j, apx_1, apy_1, apz_1, c0x_1, c0y_1, c0z_1, idx_sc = closest_cp_cc_top1(
-            cc0x, cc0y, cc0z, apx, apy, apz, valid_sc, neg_S_pts, s_b, n_b, P_cc, same_c0, c_i_idx, half_s2=half_s2
+        idx_cp, idx_j, apx_1, apy_1, apz_1, c0x_1, c0y_1, c0z_1, idx_sc = closest_cp_cc_top1_c2f(
+            cc0x, cc0y, cc0z, apx, apy, apz, valid_sc, neg_S_pts, s_b, n_b, P_cc, c_i_idx, sc_ids, row_sc_off, half_s2, stride=c2f_stride
         )
         cpx_v, cpy_v, cpz_v = apx_1[idx_cp], apy_1[idx_cp], apz_1[idx_cp]
         spx_v, spy_v, spz_v = _surf_cell_proj(
@@ -529,10 +598,24 @@ def make_metrics_checker_b(s_b, n_b, n_th, n_ze, P_bs, P_cc, P_cv):
         d2_cp_c2s = jnp.min(jnp.where(mask_c_rep, (spx_c - c0x_1) ** 2 + (spy_c - c0y_1) ** 2 + (spz_c - c0z_1) ** 2, jnp.float32(1e6)))
         min_cp = jnp.sqrt(jnp.minimum(d2_cp_s2c, d2_cp_c2s) + 1e-8) / mr_unit
 
+        # Vertex + edge-midpoint bidirectional segment projection (effective resolution 2*P_cc = 448 > DESC 401!)
         p_j = idx_j % P_cc
         base_j = idx_j - p_j
         dx_cc, dy_cc, dz_cc, _, _ = _seg_proj_bidir_1d(c0x_1, c0y_1, c0z_1, apx_1, apy_1, apz_1, base_j, p_j, P_cc)
-        min_cc = jnp.sqrt(jnp.min(jnp.where(mask_c_rep, dx_cc * dx_cc + dy_cc * dy_cc + dz_cc * dz_cc, 1e6)) + 1e-8) / mr_unit
+        d2_vert = dx_cc * dx_cc + dy_cc * dy_cc + dz_cc * dz_cc
+
+        mid_x = (jnp.float32(0.5) * (cc0x + cc0x[:, nxt_p])).reshape(N_C0)
+        mid_y = (jnp.float32(0.5) * (cc0y + cc0y[:, nxt_p])).reshape(N_C0)
+        mid_z = (jnp.float32(0.5) * (cc0z + cc0z[:, nxt_p])).reshape(N_C0)
+        dx_m1, dy_m1, dz_m1, _, _ = _seg_proj_bidir_1d(mid_x, mid_y, mid_z, apx_1, apy_1, apz_1, base_j, p_j, P_cc)
+        d2_m1 = dx_m1 * dx_m1 + dy_m1 * dy_m1 + dz_m1 * dz_m1
+        idx_j_n = idx_j.reshape(n_b, P_cc)[:, nxt_p].reshape(N_C0)
+        p_jn = idx_j_n % P_cc
+        base_jn = idx_j_n - p_jn
+        dx_m2, dy_m2, dz_m2, _, _ = _seg_proj_bidir_1d(mid_x, mid_y, mid_z, apx_1, apy_1, apz_1, base_jn, p_jn, P_cc)
+        d2_m2 = dx_m2 * dx_m2 + dy_m2 * dy_m2 + dz_m2 * dz_m2
+        d2_cc_all = jnp.minimum(d2_vert, jnp.minimum(d2_m1, d2_m2))
+        min_cc = jnp.sqrt(jnp.min(jnp.where(mask_c_rep, d2_cc_all, jnp.float32(1e6))) + 1e-8) / mr_unit
         return min_cc, min_cp
 
     def eval_metrics(x, mr_unit, surf_geom, sym_ctx, surf_dual=None):
@@ -687,9 +770,9 @@ def make_stage_components_var(
         s_cc = jnp.where(al_b, s_cc_al, jnp.float32(1.0))
         sc2_w = jnp.where(al_b, jnp.float32(1.0), jnp.float32(0.5))
 
-        fe_thr = jnp.where(al_b, thr_base[0] - mu[0], jnp.float32(0.55))
-        cc_thr = jnp.where(al_b, thr_base[1] + mu[1], jnp.float32(1.12))
-        cp_thr = jnp.where(al_b, thr_base[2] + mu[2], jnp.float32(1.11))
+        fe_thr = jnp.where(al_b, thr_base[0] - mu[0], jnp.float32(0.50))
+        cc_thr = jnp.where(al_b, thr_base[1] + mu[1], jnp.float32(1.13))
+        cp_thr = jnp.where(al_b, thr_base[2] + mu[2], jnp.float32(1.12))
         cv_thr = jnp.where(al_b, thr_base[3] - mu[3], jnp.float32(0.88))
         return al_b, req_cc, req_cp, req_cv, req_fe, s_fe, s_cp, s_cc, sc2_w, fe_thr, cc_thr, cp_thr, cv_thr
 
@@ -1298,8 +1381,8 @@ def make_bucket_solver(s_b, n_b):
         jnp.ones(n_b, dtype=jnp.float32),
     ])
 
-    eval_metrics_16, _ = make_metrics_checker_b(s_b, n_b, 16, 16, 24, 64, 96)
-    eval_metrics_30, eval_cc_cp_30 = make_metrics_checker_b(s_b, n_b, 30, 30, 48, 112, 336)
+    eval_metrics_16, _ = make_metrics_checker_b(s_b, n_b, 16, 16, 24, 112, 96, c2f_stride=2)
+    eval_metrics_30, eval_cc_cp_30 = make_metrics_checker_b(s_b, n_b, 30, 30, 48, 224, 336, c2f_stride=4)
 
     # s30 optimizes jointly on all 1,800 primal+dual points (zero oscillation, kills 30x30 FE aliasing!)
     s16_asm, s16_eval = make_stage_components_var(
@@ -1311,7 +1394,7 @@ def make_bucket_solver(s_b, n_b):
         c2f_stride=2, use_dual_fe=False, fe_homotopy_al=1.35,
     )
     s30_asm, s30_eval = make_stage_components_var(
-        s_b, n_b, 30, 30, 48, 112, 336, spec_al=0.005, ok_margins=(0.91, 0.94, 1.045, 1.05),
+        s_b, n_b, 30, 30, 48, 160, 336, spec_al=0.005, ok_margins=(0.91, 0.94, 1.045, 1.05),
         c2f_stride=4, use_dual_fe=True, fe_homotopy_al=1.0,
     )
 
@@ -1332,8 +1415,10 @@ def make_bucket_solver(s_b, n_b):
         c16, p16, v16, f16, sr16 = eval_metrics_16(x0, mr_u, surf16, sym_ctx)
         cc_eff, cp_eff = _effective_geom_reqs(req)
         ok0_fast = (
-            (c16 >= cc_eff * jnp.float32(1.07))
-            & (p16 >= cp_eff * jnp.float32(1.07))
+            (req[0] >= jnp.float32(0.20))
+            & (req[1] >= jnp.float32(0.20))
+            & (c16 >= cc_eff * jnp.float32(1.10))
+            & (p16 >= cp_eff * jnp.float32(1.08))
             & (v16 <= req[2] * jnp.float32(0.86))
             & (f16 <= req[3] * jnp.float32(0.78))
             & (sr16 >= jnp.float32(0.22))
@@ -1385,9 +1470,10 @@ def make_bucket_solver(s_b, n_b):
                     al_b = mode > jnp.int32(0)
                     use_al = jnp.where(al_b, jnp.float32(1.0), jnp.float32(0.0))
                     use_hom = jnp.where(mode == jnp.int32(2), jnp.float32(1.0), jnp.float32(0.0))
-                    max_steps = jnp.where(mode == jnp.int32(0), jnp.int32(34), jnp.where(mode == jnp.int32(1), jnp.int32(28), jnp.int32(40)))
+                    max_steps = jnp.where(mode == jnp.int32(0), jnp.int32(34), jnp.where(mode == jnp.int32(1), jnp.int32(38), jnp.int32(48)))
                     thr_b = jnp.where(mode == jnp.int32(1), thr_wp1, thr_al)
-                    w_init = jnp.where(al_b, wt_al, wt_nom)
+                    w_init_wp = wt_al * jnp.where(v4_init > jnp.float32(0.0), jnp.float32(2.0), jnp.float32(1.0))
+                    w_init = jnp.where(mode == jnp.int32(1), w_init_wp, jnp.where(al_b, wt_al, wt_nom))
                     is_far = bv0_raw > jnp.float32(5.0)
                     s16_cap = jnp.where(is_far | (mode == jnp.int32(2)), jnp.int32(S16_OFF_STEPS - 1), jnp.int32(S16_MAX_STEPS - 1))
                     s24_cap = jnp.where(is_far | (mode == jnp.int32(2)), jnp.int32(S24_OFF_STEPS - 1), jnp.int32(S24_MAX_STEPS - 1))
@@ -1527,7 +1613,7 @@ def make_bucket_solver(s_b, n_b):
                             ),
                             None,
                         )
-                        need_w_only = (promote & (~need_exact_chk)) | ((stage == 2) & (~need_exact_chk) & ((k_stage % 2) == 1))
+                        need_w_only = (promote & (~need_exact_chk)) | ((stage == 2) & (~need_exact_chk))
 
                         def do_exact_check(z):
                             xt, lt = z
@@ -1543,7 +1629,11 @@ def make_bucket_solver(s_b, n_b):
                             v4_t = jax.lax.cond((stage == 2) & acc, _eval_s30_fast, _eval_full, None)
                             vt = jnp.max(v4_t)
                             better = vt < bv
-                            ok_step = vt < bv + jnp.float32(0.05)
+                            ok_nom = vt < bv + jnp.float32(0.05)
+                            ok_al = (vt < bv * jnp.float32(1.02) + jnp.float32(0.05)) | (
+                                jnp.sum(v4_t * v4_t) < jnp.sum(v4 * v4) * jnp.float32(0.98)
+                            )
+                            ok_step = (al_b & ok_al) | ((~al_b) & ok_nom)
                             nbx = jnp.where(better, xt, bx)
                             nbv = jnp.where(better, vt, bv)
                             nbv4 = jnp.where(better, v4_t, bv4)
@@ -1573,7 +1663,7 @@ def make_bucket_solver(s_b, n_b):
                             fixed_pt = (
                                 (stage == 2)
                                 & (k_stage >= 1)
-                                & ((~acc) | (vt >= bv + jnp.float32(0.05)))
+                                & ((~acc) | (~ok_step))
                                 & (l >= jnp.float32(19.99))
                                 & (jnp.max(jnp.abs(nw - w)) <= jnp.float32(0.0))
                                 & (jnp.max(jnp.abs(nmu - mu)) <= jnp.float32(0.0))
@@ -1592,10 +1682,17 @@ def make_bucket_solver(s_b, n_b):
                                 w,
                             )
                             nw = jnp.where(al_b, nw_al, nw_nom)
+                            nmu_est = jnp.clip(
+                                mu + jnp.float32(0.10) * jnp.minimum(v4_est, jnp.float32(0.25))
+                                - jnp.where(v4_est <= 0.0, jnp.float32(0.02), jnp.float32(0.0)),
+                                jnp.float32(0.0),
+                                mu_max,
+                            )
+                            nmu = jnp.where(al_b & need_w_only, nmu_est, mu)
                             nstage = jnp.where(promote, stage + jnp.int32(1), stage)
                             nk_stage = jnp.where(promote, jnp.int32(0), k_stage + jnp.int32(1))
                             nl = jnp.where(promote, jnp.float32(0.03), lt)
-                            return xt, nw, mu, nl, k + jnp.int32(1), nstage, nk_stage, bx, bv, v4, bv4
+                            return xt, nw, nmu, nl, k + jnp.int32(1), nstage, nk_stage, bx, bv, v4, bv4
 
                         return jax.lax.cond(need_exact_chk, do_exact_check, skip_or_w_update, (x_try, l_try))
 
@@ -1693,14 +1790,23 @@ eval_surf_30 = make_surf_geom(30, 30)
 eval_surf_30_dual = make_surf_geom(30, 30, stagger=True)
 
 solve_c4 = make_bucket_solver(10, 4)
-solve_c5 = make_bucket_solver(8, 5)
+solve_c5_lo = make_bucket_solver(6, 5)
+solve_c5_hi = make_bucket_solver(10, 5)
 solve_large = make_bucket_solver(10, 8)
 
 
 def solve_full(b_rcos, b_zsin, reqs, nfp, ncoils):
     R0 = jnp.maximum(jnp.abs(b_rcos[0, 4]), 0.1)
     rc_n, zs_n = (b_rcos / R0).reshape(45), (b_zsin / R0).reshape(45)
-    cx, cy, cz, cur, _, mr_u, _ = forward_var(v8_p, b_rcos, b_zsin, reqs[:4], nfp, ncoils)
+    # Clamp OOD requirements strictly for the warm-start MLP (e.g. req_cv=126..840 on loose shapes),
+    # while keeping exact unmodified reqs[:4] for all LM physics and certification gates!
+    reqs_nn = jnp.array([
+        jnp.clip(reqs[0], jnp.float32(0.05), jnp.float32(2.0)),
+        jnp.clip(reqs[1], jnp.float32(0.05), jnp.float32(2.5)),
+        jnp.clip(reqs[2], jnp.float32(0.5), jnp.float32(12.0)),
+        jnp.clip(reqs[3], jnp.float32(0.002), jnp.float32(1.0)),
+    ], jnp.float32)
+    cx, cy, cz, cur, _, mr_u, _ = forward_var(v8_p, b_rcos, b_zsin, reqs_nn, nfp, ncoils)
     x0_full = jnp.concatenate([(jnp.stack([cx, cy, cz], axis=1) / R0).reshape(N_MAX * 45), cur / (1e5 * R0)])
     # Compute ONLY surf16 upfront so Stage-0A exits pay ~2ms instead of computing 24/30/dual grids!
     surf16 = eval_surf_16(rc_n, zs_n, nfp)
@@ -1708,8 +1814,13 @@ def solve_full(b_rcos, b_zsin, reqs, nfp, ncoils):
         ncoils <= 4,
         lambda _: solve_c4(x0_full, b_rcos, b_zsin, reqs[:4], mr_u, nfp, ncoils, rc_n, zs_n, surf16),
         lambda _: jax.lax.cond(
-            (nfp <= 4) & (ncoils <= 5),
-            lambda __: solve_c5(x0_full, b_rcos, b_zsin, reqs[:4], mr_u, nfp, ncoils, rc_n, zs_n, surf16),
+            ncoils <= 5,
+            lambda __: jax.lax.cond(
+                nfp <= 3,
+                lambda ___: solve_c5_lo(x0_full, b_rcos, b_zsin, reqs[:4], mr_u, nfp, ncoils, rc_n, zs_n, surf16),
+                lambda ___: solve_c5_hi(x0_full, b_rcos, b_zsin, reqs[:4], mr_u, nfp, ncoils, rc_n, zs_n, surf16),
+                None,
+            ),
             lambda __: solve_large(x0_full, b_rcos, b_zsin, reqs[:4], mr_u, nfp, ncoils, rc_n, zs_n, surf16),
             None,
         ),
