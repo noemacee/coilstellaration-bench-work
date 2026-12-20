@@ -812,7 +812,7 @@ def make_stage_components_var(
             return JTJ_r, g_r, J_pad
 
         # 3-tier dynamic active-row Biot-Savart Jacobian:
-        # 7.5x cheaper when n_act_fe==0 (loose/geometrically-limited steps), 3x cheaper when <=80 (exact polish), full 240 otherwise.
+        # 10x cheaper when n_act_fe==0 (loose/geometrically-limited steps), 3.75x cheaper when <=K_FE_MID (exact polish), full K_FE otherwise.
         JTJ_fe, g_fe, J_fe_w = jax.lax.cond(
             n_act_fe == 0,
             lambda _: _fe_jac_tier(K_FE_ZERO),
@@ -1404,7 +1404,7 @@ def make_bucket_solver(s_b, n_b):
         cu0 = x0_full[N_MAX * 45:][:n_b]
         x0 = jnp.concatenate([cm0.reshape(N_CM), cu0]).astype(jnp.float32)
 
-        # ---- Two-tier ultra-fast Stage-0 exit (Tier-0A 16x16 P32 ~2ms -> Tier-0B DESC-aligned 40x21+40x20 P72 only if maybe_ok0) ----
+        # ---- Two-tier ultra-fast Stage-0 exit (Tier-0A 16x16 P32 ~2ms -> Tier-0B DESC-aligned 40x21+40x20 P64 only if maybe_ok0) ----
         c16, p16, v16, f16, sr16 = eval_metrics_16(x0, mr_u, surf16, sym_ctx)
         cc_eff, cp_eff = _effective_geom_reqs(req)
         ok0_fast = (
