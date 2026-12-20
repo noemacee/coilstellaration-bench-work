@@ -19,6 +19,8 @@ paths.ensure_lib_on_path()
 from train_coil_equiv_var import N_MAX, S_MAX, forward_var, init_var, make_var_tokens
 from test_fresh_lm_var import coil_basis
 from export_fresh_lm_var_v19 import (
+    _biotsavart_eval_surf,
+    _biotsavart_prep_var,
     _effective_geom_reqs,
     _seg_proj_bidir_1d,
     _surf_cell_proj,
@@ -51,13 +53,14 @@ def _hinge_lin_quad(x, scale=0.03, cap=4.0):
     return jnp.where(raw < cap, raw, cap + jnp.log1p(jnp.maximum(raw - cap, 0.0)))
 
 
-def make_var_loss_r04(n_th=24, n_ze=24, P_bs=40, P_cc=96, P_cv=192):
-    """Exact half-period differentiable physics loss aligned with export_fresh_lm_var_v19's v4_30."""
-    eval_surf = make_surf_geom(n_th, n_ze)
+def make_var_loss_r04(n_th=32, n_ze=17, P_bs=64, P_cc=96, P_cv=192):
+    """Exact half-period DESC-aligned differentiable physics loss (SGEMM primal+dual BS, continuous cp, top-2 cc, cv+cusp)."""
+    eval_surf = make_surf_geom(n_th, n_ze, stagger=False)
+    eval_surf_d = make_surf_geom(n_th, n_ze - 1, stagger=True)
     B_bs, dB_bs, _, dt_bs = coil_basis(P_bs)
+    dB_bs_dt = dB_bs * dt_bs
     B_cc, _, _, _ = coil_basis(P_cc)
     _, dB_cv, d2B_cv, _ = coil_basis(P_cv)
-    M_tot = S_MAX * N_MAX * P_bs
     N_C0 = N_MAX * P_cc
     S_C = S_MAX * N_MAX
     c_i_idx = jnp.repeat(jnp.arange(N_MAX, dtype=jnp.int32), P_cc)
@@ -70,56 +73,32 @@ def make_var_loss_r04(n_th=24, n_ze=24, P_bs=40, P_cc=96, P_cv=192):
         cm = jnp.stack([cx, cy, cz], axis=1) / R0
         ci = cur / R0
 
+        surf_p = eval_surf(rc_n, zs_n, nfp)
+        surf_d = eval_surf_d(rc_n, zs_n, nfp)
         (
-            sx, sy, sz, sx1, sy1, sz1, nx, ny, nz, neg_S_pts,
+            _, _, _, sx1, sy1, sz1, _, _, _, neg_S_pts,
             ethx, ethy, ethz, ezex, ezey, ezez,
             dtx, dty, dtz, dzx, dzy, dzz, dth_max, dze_max,
-        ) = eval_surf(rc_n, zs_n, nfp)
+        ) = surf_p
         R_sym, s_sign, mask_s = sym_mats_b(nfp, S_MAX)
         valid_sc = (mask_s[:, None] & mask_c[None, :])[:, :, None]
+        sym_ctx = (R_sym, s_sign, mask_s, mask_c, valid_sc)
 
         req_cc, req_cp = _effective_geom_reqs(reqs)
         req_cv = jnp.maximum(reqs[2], 1e-3)
         req_fe = jnp.maximum(reqs[3], 1e-3)
 
-        # 1. Biot-Savart field error on half-period [0, pi] surface (P_bs=40)
-        c0x, c0y, c0z = cm[:, 0, :] @ B_bs, cm[:, 1, :] @ B_bs, cm[:, 2, :] @ B_bs
-        dc0x, dc0y, dc0z = (
-            (cm[:, 0, :] @ dB_bs) * dt_bs,
-            (cm[:, 1, :] @ dB_bs) * dt_bs,
-            (cm[:, 2, :] @ dB_bs) * dt_bs,
-        )
-        px = R_sym[:, 0, 0, None, None] * c0x + R_sym[:, 0, 1, None, None] * c0y
-        py = R_sym[:, 1, 0, None, None] * c0x + R_sym[:, 1, 1, None, None] * c0y
-        pz = R_sym[:, 2, 2, None, None] * c0z
-        dlx = R_sym[:, 0, 0, None, None] * dc0x + R_sym[:, 0, 1, None, None] * dc0y
-        dly = R_sym[:, 1, 0, None, None] * dc0x + R_sym[:, 1, 1, None, None] * dc0y
-        dlz = R_sym[:, 2, 2, None, None] * dc0z
-        I_sc = (s_sign[:, None] * ci[None, :])[:, :, None] * valid_sc.astype(jnp.float32)
-
-        If = jnp.broadcast_to(I_sc, (S_MAX, N_MAX, P_bs)).reshape(1, M_tot)
-        udlx = dlx.reshape(1, M_tot) * If
-        udly = dly.reshape(1, M_tot) * If
-        udlz = dlz.reshape(1, M_tot) * If
-        rx = sx - px.reshape(1, M_tot)
-        ry = sy - py.reshape(1, M_tot)
-        rz = sz - pz.reshape(1, M_tot)
-        r2 = rx * rx + ry * ry + rz * rz + 1e-8
-        r_inv = jax.lax.rsqrt(r2)
-        r3_inv = r_inv * (r_inv * r_inv)
-        Bx = jnp.sum((udly * rz - udlz * ry) * r3_inv, axis=1)
-        By = jnp.sum((udlz * rx - udlx * rz) * r3_inv, axis=1)
-        Bz = jnp.sum((udlx * ry - udly * rx) * r3_inv, axis=1)
-        B_mag = jnp.sqrt(Bx * Bx + By * By + Bz * Bz + 1e-8)
-        Bn_norm = (Bx * nx + By * ny + Bz * nz) / B_mag
-        fe = jnp.sqrt(Bn_norm * Bn_norm + 1e-12)
+        # 1. Exact SGEMM Biot-Savart field error on DESC-aligned primal + staggered dual half-period checkerboard
+        _, _, _, _, _, _, all_I, P_mat, p2, Q = _biotsavart_prep_var(cm, ci, B_bs, dB_bs_dt, sym_ctx, S_MAX, N_MAX, P_bs)
+        fe_p, *_ = _biotsavart_eval_surf(P_mat, p2, all_I, Q, surf_p)
+        fe_d, *_ = _biotsavart_eval_surf(P_mat, p2, all_I, Q, surf_d)
+        fe = jnp.sqrt(jnp.concatenate([fe_p, fe_d], axis=0) ** 2 + jnp.float32(1e-12))
         max_fe = jnp.max(fe)
-        # Capped relative hinge keeps strong fe gradients on tight (0..2x) without drowning out cc/cp
         fe_pt = (fe - req_fe * 0.78) / req_fe
         fe_mx = (max_fe - req_fe * 0.81) / req_fe
         loss_fe = (
-            jnp.mean(_hinge_lin_quad(fe_pt, 0.05, cap=2.5))
-            + 2.5 * _hinge_lin_quad(fe_mx, 0.04, cap=3.0)
+            jnp.mean(_hinge_lin_quad(fe_pt, 0.05, cap=5.0))
+            + 2.5 * _hinge_lin_quad(fe_mx, 0.04, cap=6.0)
         )
 
         # 2. Continuous coil-to-plasma (_surf_cell_proj) & bidirectional top-2 coil-to-coil
@@ -274,10 +253,10 @@ def main():
     ap.add_argument("--steps", type=int, default=16000)
     ap.add_argument("--bs-teacher", type=int, default=64)
     ap.add_argument("--bs-phys", type=int, default=64)
-    ap.add_argument("--lr", type=float, default=1.5e-4)
-    ap.add_argument("--w-mse-c", type=float, default=120.0, help="O(1)-balanced coil Fourier MSE weight")
-    ap.add_argument("--w-mse-i", type=float, default=20.0, help="O(1)-balanced coil current MSE weight")
-    ap.add_argument("--w-phys", type=float, default=0.35, help="Scale on physics loss so MSE + physics are O(1) balanced")
+    ap.add_argument("--lr", type=float, default=6e-5)
+    ap.add_argument("--w-mse-c", type=float, default=4000.0, help="O(1)-balanced coil Fourier MSE weight (since mse_c ~ 1e-4)")
+    ap.add_argument("--w-mse-i", type=float, default=2.0, help="Scale-invariant normalized coil current MSE weight")
+    ap.add_argument("--w-phys", type=float, default=1.0, help="Scale on DESC-aligned physics loss")
     ap.add_argument("--eval-every", type=int, default=1000)
     ap.add_argument("--seed", type=int, default=404)
     ap.add_argument("--teacher-new", type=str, default="")
@@ -428,7 +407,7 @@ def main():
     opt = optax.chain(optax.clip_by_global_norm(1.0), optax.adamw(sched, weight_decay=1e-4))
     opt_state = opt.init(params)
 
-    var_loss_r04 = make_var_loss_r04(n_th=24, n_ze=24, P_bs=40, P_cc=96, P_cv=192)
+    var_loss_r04 = make_var_loss_r04(n_th=32, n_ze=17, P_bs=64, P_cc=96, P_cv=192)
 
     w_mse_c = jnp.float32(args.w_mse_c)
     w_mse_i = jnp.float32(args.w_mse_i)
@@ -445,18 +424,22 @@ def main():
             + jnp.sum(jnp.mean((cy - yy) ** 2, axis=-1) * mf)
             + jnp.sum(jnp.mean((cz - yz) ** 2, axis=-1) * mf)
         ) / (3.0 * denom * R0 * R0)
-        mse_i = jnp.sum(((cur - yu) / (1e5 * R0)) ** 2 * mf) / denom
-        # O(1)-balanced teacher supervision + physics (fixes 2000x MSE drowning from legacy r04!)
-        tot = w_phys * phys_l + has_t * (w_mse_c * mse_c + w_mse_i * mse_i)
-        return tot, s0_ok, fe
+        # Scale-invariant current direction MSE (since Bn/|B| is invariant to global current scaling!)
+        cur_rms = jnp.sqrt(jnp.sum((cur * mf) ** 2) / denom + jnp.float32(1e-6))
+        yu_rms = jnp.sqrt(jnp.sum((yu * mf) ** 2) / denom + jnp.float32(1e-6))
+        mse_i = jnp.sum(((cur / cur_rms - yu / yu_rms) ** 2) * mf) / denom
+        # Gate out rare far-basin teachers (mse_c > 0.01) so we never average opposite poloidal phases
+        same_basin = has_t * (mse_c < jnp.float32(0.01)).astype(jnp.float32)
+        tot = w_phys * phys_l + same_basin * (w_mse_c * mse_c + w_mse_i * mse_i)
+        return tot, s0_ok, phys_l, same_basin * mse_c
 
     @jax.jit
     def step_fn(p, st, br, bz, bq, bnf, bnc, bx, by, bzz, bu, ht):
         def bl(pp):
-            ls, oks, fes = jax.vmap(
+            ls, oks, pls, mcs = jax.vmap(
                 lambda r, z, q, nf, nc_, x, y, zz, u, h: loss_one(pp, r, z, q, nf, nc_, x, y, zz, u, h)
             )(br, bz, bq, bnf, bnc, bx, by, bzz, bu, ht)
-            return jnp.mean(ls), (jnp.mean(oks.astype(jnp.float32)), jnp.mean(fes))
+            return jnp.mean(ls), (jnp.mean(oks.astype(jnp.float32)), jnp.mean(pls), jnp.mean(mcs))
 
         (l, aux), grads = jax.value_and_grad(bl, has_aux=True)(p)
         ups, st = opt.update(grads, st, p)
@@ -530,22 +513,24 @@ def main():
 
         p_nf = nfp_tr[ip]
         p_nc = nc_tr[ip]
-        p_rq = sample_reqs_stratified(rng, bs_p, p_nf, p_nc)
-        # Half of pure-physics batch uses real unclipped train reqs (full benchmark support incl. req_cp<0.28),
-        # half uses stratified L/M/T
-        half_p = bs_p // 2
-        base_q = req_tr[ip[:half_p]].copy()
-        jit_f = np.exp(rng.uniform(-0.18, 0.18, size=(half_p, 4))).astype(np.float32)
-        base_q *= jit_f
-        p_rq[:half_p] = base_q
-        # Apply fatness augmentation mainly on loose/medium samples so tight targets stay physically feasible
+        # 100% real-train-derived feasible (L/M/T) reqs (NO synthetic infeasible combos!)
+        p_rq = req_tr[ip].copy()
+        n_pl = bs_p // 3
+        # 1/3 relaxed-real Loose (covering req_cp down to 0.05 & req_fe in [0.10, 0.55])
+        p_rq[:n_pl, 0] = np.minimum(p_rq[:n_pl, 0], rng.uniform(0.10, 0.72, size=n_pl).astype(np.float32))
+        p_rq[:n_pl, 1] = np.minimum(p_rq[:n_pl, 1], rng.uniform(0.05, 0.85, size=n_pl).astype(np.float32))
+        p_rq[:n_pl, 2] = np.maximum(p_rq[:n_pl, 2], np.exp(rng.uniform(np.log(2.0), np.log(12.0), size=n_pl)).astype(np.float32))
+        p_rq[:n_pl, 3] = np.exp(rng.uniform(np.log(0.10), np.log(0.55), size=n_pl)).astype(np.float32)
+        # 2/3 real train Medium/Tight with gentle +-12% log-jitter
+        p_rq[n_pl:] *= np.exp(rng.uniform(-0.12, 0.12, size=(bs_p - n_pl, 4))).astype(np.float32)
+        # Apply mild fatness augmentation mainly on loose/medium samples
         is_lm = p_rq[:, 3] >= 0.03
         p_rc = brc_tr[ip].copy()
         p_zs = bzs_tr[ip].copy()
         if is_lm.any():
-            p_rc[is_lm], p_zs[is_lm] = augment_fatness(p_rc[is_lm], p_zs[is_lm], rng, prob=0.40)
+            p_rc[is_lm], p_zs[is_lm] = augment_fatness(p_rc[is_lm], p_zs[is_lm], rng, prob=0.25)
         if (~is_lm).any():
-            p_rc[~is_lm], p_zs[~is_lm] = augment_fatness(p_rc[~is_lm], p_zs[~is_lm], rng, prob=0.10)
+            p_rc[~is_lm], p_zs[~is_lm] = augment_fatness(p_rc[~is_lm], p_zs[~is_lm], rng, prob=0.05)
 
         br = np.concatenate([tb_rc[it], p_rc], axis=0)
         bz = np.concatenate([tb_zs[it], p_zs], axis=0)
@@ -557,7 +542,7 @@ def main():
         bzz = np.concatenate([tb_cz[it], zero_x], axis=0)
         bu = np.concatenate([tb_cu[it], zero_u], axis=0)
 
-        params, opt_state, l, (ok, fe) = step_fn(
+        params, opt_state, l, (ok, pl_m, mc_m) = step_fn(
             params, opt_state,
             jnp.asarray(br), jnp.asarray(bz), jnp.asarray(bq),
             jnp.asarray(bnf), jnp.asarray(bnc),
@@ -588,7 +573,7 @@ def main():
                     )
                 os.replace(tmp_pkl, out_pkl)
             print(
-                f"step {s:5d} ({time.time()-t0:5.1f}s) | tr={float(l):.4f} ok={float(ok):.3f} | "
+                f"step {s:5d} ({time.time()-t0:5.1f}s) | tr={float(l):.3f} (ph={float(pl_m):.2f} mc={float(mc_m):.5f}) ok={float(ok):.3f} | "
                 f"val_s0={float(s0):.3f} (L={float(s0l):.3f} M={float(s0m):.3f} T={float(s0t):.3f}) "
                 f"mlog={float(ml):.4f} (L={float(mll):.3f} M={float(mlm):.3f} T={float(mlt):.3f}) "
                 f"score={score:.4f}{saved}",
