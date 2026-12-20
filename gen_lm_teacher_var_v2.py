@@ -546,43 +546,61 @@ def generate_via_onnx_parallel(args, dv, tr, t0):
     rng = np.random.default_rng(args.seed)
     n_cand = int(args.max_tried)
 
-    # 85% real physically-feasible ~is_holdout train (boundary, reqs) pairs (stratified L/M/T and weighted toward
-    # hard (nfp, nc) pairs, ~98% feasible at ~0.45s/shape!) + 15% mild jittered/fatness-augmented real pairs.
-    # Avoids burning CPU on physically infeasible synthetic tight combos!
+    # Balanced 30% relaxed-real Loose + 35% real Medium (fe>=0.025) + 35% real Tight (0.004<=fe<0.025)
+    # strictly from ~is_holdout train pairs (~95%+ physically feasible -> ~60 shapes/s across 32 workers!).
     weight_map = {
         (5, 4): 3.0, (4, 4): 1.5, (4, 5): 1.6, (3, 5): 1.8, (3, 6): 1.4,
         (4, 6): 1.5, (4, 7): 1.5, (4, 8): 1.5, (5, 5): 1.2, (5, 6): 1.0,
     }
     pair_w = np.array([weight_map.get((int(a), int(b)), 0.7) for a, b in zip(nfp_all, nc_all)], dtype=np.float64)
     fe_tr = req_all[:, 3]
-    idx_l = np.where(fe_tr >= 0.10)[0]
-    idx_m = np.where((fe_tr >= 0.025) & (fe_tr < 0.10))[0]
-    idx_t = np.where(fe_tr < 0.025)[0]
+    idx_all = np.arange(len(fe_tr))
+    idx_m = np.where(fe_tr >= 0.025)[0]
+    idx_t = np.where((fe_tr >= 0.004) & (fe_tr < 0.025))[0]
 
     def _sample_stratum(idxs, k):
         p = pair_w[idxs]
         p = p / p.sum()
         return rng.choice(idxs, size=k, replace=True, p=p)
 
-    # Balanced 30% loose, 35% medium, 35% tight across real feasible ~is_holdout train distribution
     n_l = int(n_cand * 0.30)
     n_m = int(n_cand * 0.35)
     n_t = n_cand - n_l - n_m
-    all_idx = np.concatenate([_sample_stratum(idx_l, n_l), _sample_stratum(idx_m, n_m), _sample_stratum(idx_t, n_t)])
-    rng.shuffle(all_idx)
 
+    i_l = _sample_stratum(idx_all, n_l)
+    i_m = _sample_stratum(idx_m, n_m)
+    i_t = _sample_stratum(idx_t, n_t)
+
+    # Loose: relax real train reqs into full loose support (incl. req_cp down to 0.05 & req_fe up to 0.55)
+    rq_l = req_all[i_l].copy()
+    rq_l[:, 0] = np.minimum(rq_l[:, 0], rng.uniform(0.10, 0.72, size=n_l).astype(np.float32))
+    rq_l[:, 1] = np.minimum(rq_l[:, 1], rng.uniform(0.05, 0.85, size=n_l).astype(np.float32))
+    rq_l[:, 2] = np.maximum(rq_l[:, 2], np.exp(rng.uniform(np.log(2.0), np.log(12.0), size=n_l)).astype(np.float32))
+    rq_l[:, 3] = np.exp(rng.uniform(np.log(0.10), np.log(0.55), size=n_l)).astype(np.float32)
+
+    # Medium: real train fe in [0.025, 0.10] with gentle +-12% jitter + cp occasionally up to 1.20
+    rq_m = req_all[i_m].copy() * np.exp(rng.uniform(-0.12, 0.12, size=(n_m, 4))).astype(np.float32)
+    cp_hi_m = rng.random(n_m) < 0.25
+    rq_m[cp_hi_m, 1] *= rng.uniform(1.0, 1.22, size=int(cp_hi_m.sum())).astype(np.float32)
+
+    # Tight: real train fe in [0.004, 0.025) with gentle +-10% jitter + cp occasionally up to 1.20
+    rq_t = req_all[i_t].copy() * np.exp(rng.uniform(-0.10, 0.10, size=(n_t, 4))).astype(np.float32)
+    cp_hi_t = rng.random(n_t) < 0.25
+    rq_t[cp_hi_t, 1] *= rng.uniform(1.0, 1.18, size=int(cp_hi_t.sum())).astype(np.float32)
+
+    all_idx = np.concatenate([i_l, i_m, i_t])
     br = brc_all[all_idx].copy()
     bz = bzs_all[all_idx].copy()
-    rq = req_all[all_idx].copy()
+    rq = np.concatenate([rq_l, rq_m, rq_t], axis=0)
     nf = nfp_all[all_idx].copy()
     nc = nc_all[all_idx].copy()
 
-    # Gentle +-10% log-jitter on 35% of samples + mild fatness augmentation on 15% of loose/medium samples
-    jit_mask = rng.random(n_cand) < 0.35
-    rq[jit_mask] *= np.exp(rng.uniform(-0.10, 0.10, size=(int(jit_mask.sum()), 4))).astype(np.float32)
+    # Mild fatness augmentation on 20% of loose/medium samples
     lm_mask = rq[:, 3] >= 0.03
     if lm_mask.any():
-        br[lm_mask], bz[lm_mask] = augment_fatness(br[lm_mask], bz[lm_mask], rng, prob=0.15)
+        br[lm_mask], bz[lm_mask] = augment_fatness(br[lm_mask], bz[lm_mask], rng, prob=0.20)
+    perm = rng.permutation(n_cand)
+    br, bz, rq, nf, nc = br[perm], bz[perm], rq[perm], nf[perm], nc[perm]
 
     n_workers = max(1, int(args.workers))
     chunk_sz = 100

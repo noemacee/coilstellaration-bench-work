@@ -369,7 +369,7 @@ def main():
     print(f"Total certified teacher pool: {len(tb_rq)} samples ({time.time()-t0:.1f}s)", flush=True)
 
     # Strictly held-out stratified validation set (from variable_shape_train is_holdout==True; ZERO eval leakage!)
-    # 256 loose (req_fe>=0.10) + 256 medium (0.025<=req_fe<0.10) + 256 tight (req_fe<0.025) = 768 real holdout samples
+    # 256 relaxed-real loose + 256 real medium (fe>=0.025) + 256 real tight (0.004<=fe<0.025) = 768 holdout samples
     val_rng = np.random.default_rng(777)
     ho_brc = dv["boundary_r_cos"][ho_mask].astype(np.float32)
     ho_bzs = dv["boundary_z_sin"][ho_mask].astype(np.float32)
@@ -377,20 +377,23 @@ def main():
     ho_nfp = dv["n_field_periods"][ho_mask].astype(np.int32)
     ho_nc = dv["n_coils_per_half_period"][ho_mask].astype(np.int32)
     ho_fe = ho_req[:, 3]
-    ho_l = np.where(ho_fe >= 0.10)[0]
-    ho_m = np.where((ho_fe >= 0.025) & (ho_fe < 0.10))[0]
-    ho_t = np.where(ho_fe < 0.025)[0]
-    va_idx = np.concatenate([
-        val_rng.choice(ho_l, size=256, replace=len(ho_l) < 256),
-        val_rng.choice(ho_m, size=256, replace=len(ho_m) < 256),
-        val_rng.choice(ho_t, size=256, replace=len(ho_t) < 256),
-    ])
+    ho_all = np.arange(len(ho_fe))
+    ho_m = np.where(ho_fe >= 0.025)[0]
+    ho_t = np.where((ho_fe >= 0.004) & (ho_fe < 0.025))[0]
+    iv_l = val_rng.choice(ho_all, size=256, replace=len(ho_all) < 256)
+    iv_m = val_rng.choice(ho_m, size=256, replace=len(ho_m) < 256)
+    iv_t = val_rng.choice(ho_t, size=256, replace=len(ho_t) < 256)
+    va_rq_l = ho_req[iv_l].copy()
+    va_rq_l[:, 0] = np.minimum(va_rq_l[:, 0], val_rng.uniform(0.10, 0.72, size=256).astype(np.float32))
+    va_rq_l[:, 1] = np.minimum(va_rq_l[:, 1], val_rng.uniform(0.05, 0.85, size=256).astype(np.float32))
+    va_rq_l[:, 2] = np.maximum(va_rq_l[:, 2], np.exp(val_rng.uniform(np.log(2.0), np.log(12.0), size=256)).astype(np.float32))
+    va_rq_l[:, 3] = np.exp(val_rng.uniform(np.log(0.10), np.log(0.55), size=256)).astype(np.float32)
+    va_idx = np.concatenate([iv_l, iv_m, iv_t])
     va_brc_np = ho_brc[va_idx]
     va_bzs_np = ho_bzs[va_idx]
-    va_req_np = ho_req[va_idx]
+    va_req_np = np.concatenate([va_rq_l, ho_req[iv_m], ho_req[iv_t]], axis=0)
     va_nfp_np = ho_nfp[va_idx]
     va_nc_np = ho_nc[va_idx]
-    va_stratum = np.concatenate([np.zeros(256, np.int32), np.ones(256, np.int32), np.full(256, 2, np.int32)])
 
     va_brc = jnp.asarray(va_brc_np, jnp.float32)
     va_bzs = jnp.asarray(va_bzs_np, jnp.float32)
