@@ -371,10 +371,15 @@ def main() -> int:
 
     if args.desc_device == "cpu":
         os.environ["JAX_PLATFORMS"] = "cpu"
-    elif args.desc_device == "gpu":
-        os.environ["JAX_PLATFORMS"] = "cuda"
-    else:
-        os.environ.pop("JAX_PLATFORMS", None)
+    elif args.desc_device in ("gpu", "auto"):
+        os.environ["JAX_PLATFORMS"] = "cuda,cpu"
+        try:
+            import desc
+            desc.set_device("gpu")
+        except Exception:
+            if args.desc_device == "gpu":
+                raise
+            os.environ["JAX_PLATFORMS"] = "cpu"
 
     requested_tracks = ["fixed_shape", "variable_shape"] if args.track == "both" else [args.track]
 

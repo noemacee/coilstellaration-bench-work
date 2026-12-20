@@ -58,7 +58,7 @@ class TestProximaSmoke(unittest.TestCase):
         stdlib = set(getattr(sys, "stdlib_module_names", set())) | {"__future__", "builtins"}
         external_allowed = stdlib | {
             "jax", "jax2onnx", "numpy", "onnx",
-            "onnxruntime", "optax", "scipy", "coilstellaration", "leaderboard", "yaml",
+            "onnxruntime", "optax", "scipy", "coilstellaration", "leaderboard", "yaml", "desc",
         }
         missing = []
         for path in ACTIVE_FILES:

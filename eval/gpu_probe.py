@@ -71,7 +71,12 @@ def main() -> int:
     if args.cpu:
         os.environ["JAX_PLATFORMS"] = "cpu"
     else:
-        os.environ.pop("JAX_PLATFORMS", None)
+        os.environ["JAX_PLATFORMS"] = "cuda,cpu"
+        try:
+            import desc
+            desc.set_device("gpu")
+        except Exception:
+            pass
 
     import jax
     import jax.numpy as jnp
