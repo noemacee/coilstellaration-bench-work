@@ -14,9 +14,9 @@ from train_coil_equiv_var import N_MAX, forward_var
 from test_fresh_lm_var import coil_basis, smooth_offset_init_var
 
 # ---- Active-row compression & Shamanskii-Geodesic LM parameters ----
-K_FE = int(os.environ.get("PROXIMA_VAR_K_FE", "240"))
-K_FE_MID = int(os.environ.get("PROXIMA_VAR_K_FE_MID", "80"))
-K_FE_ZERO = int(os.environ.get("PROXIMA_VAR_K_FE_ZERO", "32"))
+K_FE = int(os.environ.get("PROXIMA_VAR_K_FE", "160"))
+K_FE_MID = int(os.environ.get("PROXIMA_VAR_K_FE_MID", "64"))
+K_FE_ZERO = int(os.environ.get("PROXIMA_VAR_K_FE_ZERO", "24"))
 K_CC1 = int(os.environ.get("PROXIMA_VAR_K_CC1", "64"))
 K_CC2 = int(os.environ.get("PROXIMA_VAR_K_CC2", "48"))
 K_CP = int(os.environ.get("PROXIMA_VAR_K_CP", "64"))
@@ -740,7 +740,7 @@ def make_stage_components_var(
         s_cc = jnp.where(al_b, s_cc_al, jnp.float32(1.0))
         sc2_w = jnp.where(al_b, jnp.float32(1.0), jnp.float32(0.5))
 
-        fe_thr = jnp.where(al_b, thr_base[0] - mu[0], jnp.float32(0.50))
+        fe_thr = jnp.where(al_b, thr_base[0] - mu[0], jnp.float32(0.68))
         cc_thr = jnp.where(al_b, thr_base[1] + mu[1], jnp.float32(1.13))
         cp_thr = jnp.where(al_b, thr_base[2] + mu[2], jnp.float32(1.12))
         cv_thr = jnp.where(al_b, thr_base[3] - mu[3], jnp.float32(0.88))
@@ -1357,8 +1357,8 @@ mu_max = jnp.array([0.16, 0.10, 0.10, 0.10], jnp.float32)
 # Feasibility-centered AL-LM thresholds for tail rescue attempts (att 3..4); att 0..2 keep aggressive [0.50, 1.13, 1.12, 0.88]
 thr_al = jnp.array([0.74, 1.065, 1.065, 0.925], jnp.float32)
 thr_wp1 = jnp.array([0.80, 1.050, 1.050, 0.940], jnp.float32)
-# Margins strictly inside feasibility on exact DESC-aligned 1640-pt (40x21+40x20, P_bs=72) + bidir cp + P_cc=224 midpoint + P_cv=336 + cusp guard:
-esc_margin = jnp.array([0.135, 0.070, 0.080, 0.090], jnp.float32)  # fe<=0.975 (2.5% DESC cushion), cc>=1.01, cp>=1.01, cv<=0.99
+# Margins strictly inside feasibility on exact DESC-aligned 1640-pt (40x21+40x20, P_bs=64) + bidir cp + P_cc=224 midpoint + P_cv=336 + cusp guard:
+esc_margin = jnp.array([0.140, 0.070, 0.080, 0.090], jnp.float32)  # fe<=0.980 (2.0% DESC cushion), cc>=1.01, cp>=1.01, cv<=0.99
 al_target = jnp.array([0.115, 0.055, 0.060, 0.065], jnp.float32)   # fe<=0.955, cc>=1.025, cp>=1.030, cv<=0.965
 att_stop = jnp.array([0.095, 0.045, 0.050, 0.050], jnp.float32)
 in_stop_nom = jnp.array([0.080, 0.035, 0.040, 0.040], jnp.float32)
@@ -1375,19 +1375,19 @@ def make_bucket_solver(s_b, n_b):
     ])
 
     eval_metrics_16, _ = make_metrics_checker_b(s_b, n_b, 16, 16, 32, 112, 96, c2f_stride=2)
-    eval_metrics_30, eval_cc_cp_30 = make_metrics_checker_b(s_b, n_b, 40, 21, 72, 224, 336, c2f_stride=4)
+    eval_metrics_30, eval_cc_cp_30 = make_metrics_checker_b(s_b, n_b, 40, 21, 64, 224, 336, c2f_stride=4)
 
-    # s30 optimizes jointly on all 1,640 DESC-aligned (40x21 primal + 40x20 staggered, P_bs=72) nodes
+    # s30 optimizes jointly on all 1,640 DESC-aligned (40x21 primal + 40x20 staggered, P_bs=64 AVX-512) nodes
     s16_asm, s16_eval = make_stage_components_var(
-        s_b, n_b, 16, 16, 20, 64, 96, spec_al=0.04, ok_margins=(0.86, 0.86, 1.06, 1.06),
+        s_b, n_b, 16, 16, 20, 64, 96, spec_al=0.04, ok_margins=(0.89, 0.92, 1.06, 1.06),
         c2f_stride=1, use_dual_fe=False, fe_homotopy_al=2.2,
     )
     s24_asm, s24_eval = make_stage_components_var(
-        s_b, n_b, 24, 24, 36, 80, 144, spec_al=0.015, ok_margins=(0.88, 0.90, 1.055, 1.055),
+        s_b, n_b, 24, 24, 32, 80, 144, spec_al=0.015, ok_margins=(0.90, 0.93, 1.055, 1.055),
         c2f_stride=2, use_dual_fe=False, fe_homotopy_al=1.35,
     )
     s30_asm, s30_eval = make_stage_components_var(
-        s_b, n_b, 40, 21, 72, 160, 336, spec_al=0.005, ok_margins=(0.91, 0.94, 1.045, 1.05),
+        s_b, n_b, 40, 21, 64, 160, 336, spec_al=0.005, ok_margins=(0.91, 0.94, 1.045, 1.05),
         c2f_stride=4, use_dual_fe=True, fe_homotopy_al=1.0,
     )
 
