@@ -487,15 +487,23 @@ def sample_reqs_stratified(rng, bs, nfp_b, nc_b):
     return bq
 
 
-def _ort_worker_chunk(task):
-    """Run 1-core CPU ORT inference on a chunk of strictly ~is_holdout train samples."""
-    onnx_path, brc_c, bzs_c, req_c, nfp_c, nc_c = task
+_WORKER_SESS = None
+
+
+def _ort_worker_init(onnx_path):
+    global _WORKER_SESS
     import onnxruntime as ort
     so = ort.SessionOptions()
     so.intra_op_num_threads = 1
     so.inter_op_num_threads = 1
     so.log_severity_level = 3
-    sess = ort.InferenceSession(onnx_path, sess_options=so, providers=["CPUExecutionProvider"])
+    _WORKER_SESS = ort.InferenceSession(onnx_path, sess_options=so, providers=["CPUExecutionProvider"])
+
+
+def _ort_worker_chunk(task):
+    """Run 1-core CPU ORT inference on a small chunk of strictly ~is_holdout train samples."""
+    idx_c, brc_c, bzs_c, req_c, nfp_c, nc_c = task
+    sess = _WORKER_SESS
     n = len(req_c)
     cx_out = np.zeros((n, N_MAX, 15), dtype=np.float32)
     cy_out = np.zeros((n, N_MAX, 15), dtype=np.float32)
@@ -520,7 +528,7 @@ def _ort_worker_chunk(task):
                 ok_out[i] = True
         except Exception:
             pass
-    return cx_out, cy_out, cz_out, cu_out, ok_out
+    return idx_c, cx_out, cy_out, cz_out, cu_out, ok_out
 
 
 def generate_via_onnx_parallel(args, dv, tr, t0):
@@ -594,16 +602,36 @@ def generate_via_onnx_parallel(args, dv, tr, t0):
     br, bz, rq, nf, nc = br[perm], bz[perm], rq[perm], nf[perm], nc[perm]
 
     n_workers = max(1, int(args.workers))
-    chunks = np.array_split(np.arange(n_cand), n_workers)
-    tasks = [(args.onnx, br[c], bz[c], rq[c], nf[c], nc[c]) for c in chunks if len(c) > 0]
-    print(f"Running {args.onnx} on {n_cand} ~is_holdout train samples across {len(tasks)} CPU workers...", flush=True)
-    with ProcessPoolExecutor(max_workers=len(tasks), mp_context=mp.get_context("spawn")) as ex:
-        results = list(ex.map(_ort_worker_chunk, tasks))
-    cx = np.concatenate([r[0] for r in results], axis=0)
-    cy = np.concatenate([r[1] for r in results], axis=0)
-    cz = np.concatenate([r[2] for r in results], axis=0)
-    cu = np.concatenate([r[3] for r in results], axis=0)
-    ok_ort = np.concatenate([r[4] for r in results], axis=0)
+    chunk_sz = 100
+    tasks = [
+        (np.arange(st, min(st + chunk_sz, n_cand)), br[st:st + chunk_sz], bz[st:st + chunk_sz],
+         rq[st:st + chunk_sz], nf[st:st + chunk_sz], nc[st:st + chunk_sz])
+        for st in range(0, n_cand, chunk_sz)
+    ]
+    cx = np.zeros((n_cand, N_MAX, 15), dtype=np.float32)
+    cy = np.zeros((n_cand, N_MAX, 15), dtype=np.float32)
+    cz = np.zeros((n_cand, N_MAX, 15), dtype=np.float32)
+    cu = np.zeros((n_cand, N_MAX), dtype=np.float32)
+    ok_ort = np.zeros((n_cand,), dtype=bool)
+    done_cnt = 0
+    print(f"Running {args.onnx} on {n_cand} ~is_holdout train samples across {n_workers} CPU workers ({len(tasks)} chunks)...", flush=True)
+    from concurrent.futures import as_completed
+    with ProcessPoolExecutor(
+        max_workers=n_workers, mp_context=mp.get_context("spawn"),
+        initializer=_ort_worker_init, initargs=(args.onnx,),
+    ) as ex:
+        futs = [ex.submit(_ort_worker_chunk, t) for t in tasks]
+        for fut in as_completed(futs):
+            idx_c, cx_c, cy_c, cz_c, cu_c, ok_c = fut.result()
+            cx[idx_c] = cx_c
+            cy[idx_c] = cy_c
+            cz[idx_c] = cz_c
+            cu[idx_c] = cu_c
+            ok_ort[idx_c] = ok_c
+            done_cnt += len(idx_c)
+            if done_cnt <= chunk_sz or done_cnt % 1000 < chunk_sz or done_cnt == n_cand:
+                rate = done_cnt / max(time.time() - t0, 1e-3)
+                print(f"  ORT progress: {done_cnt:5d}/{n_cand} ({rate:.1f} shapes/s, {time.time()-t0:.1f}s)", flush=True)
     print(f"ORT solve complete: {int(ok_ort.sum())}/{n_cand} finite in {time.time()-t0:.1f}s; certifying on GPU with DESC-aligned (40x21+40x20, P_bs=72)...", flush=True)
 
     # Now import CUDA JAX strictly AFTER the CPU ORT worker pool has exited (zero fork/CUDA conflict!)
