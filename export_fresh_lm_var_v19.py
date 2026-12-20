@@ -14,7 +14,7 @@ from train_coil_equiv_var import N_MAX, forward_var
 from test_fresh_lm_var import coil_basis, smooth_offset_init_var
 
 # ---- Active-row compression & Shamanskii-Geodesic LM parameters ----
-K_FE = int(os.environ.get("PROXIMA_VAR_K_FE", "160"))
+K_FE = int(os.environ.get("PROXIMA_VAR_K_FE", "192"))
 K_FE_MID = int(os.environ.get("PROXIMA_VAR_K_FE_MID", "64"))
 K_FE_ZERO = int(os.environ.get("PROXIMA_VAR_K_FE_ZERO", "24"))
 K_CC1 = int(os.environ.get("PROXIMA_VAR_K_CC1", "64"))
@@ -740,7 +740,7 @@ def make_stage_components_var(
         s_cc = jnp.where(al_b, s_cc_al, jnp.float32(1.0))
         sc2_w = jnp.where(al_b, jnp.float32(1.0), jnp.float32(0.5))
 
-        fe_thr = jnp.where(al_b, thr_base[0] - mu[0], jnp.float32(0.68))
+        fe_thr = jnp.where(al_b, thr_base[0] - mu[0], jnp.float32(0.55))
         cc_thr = jnp.where(al_b, thr_base[1] + mu[1], jnp.float32(1.13))
         cp_thr = jnp.where(al_b, thr_base[2] + mu[2], jnp.float32(1.12))
         cv_thr = jnp.where(al_b, thr_base[3] - mu[3], jnp.float32(0.88))
@@ -1379,11 +1379,11 @@ def make_bucket_solver(s_b, n_b):
 
     # s30 optimizes jointly on all 1,640 DESC-aligned (40x21 primal + 40x20 staggered, P_bs=64 AVX-512) nodes
     s16_asm, s16_eval = make_stage_components_var(
-        s_b, n_b, 16, 16, 20, 64, 96, spec_al=0.04, ok_margins=(0.89, 0.92, 1.06, 1.06),
+        s_b, n_b, 16, 16, 20, 64, 96, spec_al=0.04, ok_margins=(0.86, 0.92, 1.06, 1.06),
         c2f_stride=1, use_dual_fe=False, fe_homotopy_al=2.2,
     )
     s24_asm, s24_eval = make_stage_components_var(
-        s_b, n_b, 24, 24, 32, 80, 144, spec_al=0.015, ok_margins=(0.90, 0.93, 1.055, 1.055),
+        s_b, n_b, 24, 24, 32, 80, 144, spec_al=0.015, ok_margins=(0.88, 0.93, 1.055, 1.055),
         c2f_stride=2, use_dual_fe=False, fe_homotopy_al=1.35,
     )
     s30_asm, s30_eval = make_stage_components_var(
