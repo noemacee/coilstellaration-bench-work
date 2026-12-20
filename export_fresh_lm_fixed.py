@@ -67,7 +67,7 @@ S16_MAX_STEPS = int(os.environ.get("PROXIMA_S16_MAX", "4"))
 S24_MAX_STEPS = int(os.environ.get("PROXIMA_S24_MAX", "3"))
 S16_OFF_STEPS = int(os.environ.get("PROXIMA_S16_OFF", "6"))
 S24_OFF_STEPS = int(os.environ.get("PROXIMA_S24_OFF", "4"))
-MAX_P_CC = 160
+MAX_P_CC = 128
 MAX_S = 840
 
 
@@ -598,7 +598,7 @@ def metrics_ok_x0(min_cc, min_cp, max_cv, max_fe, min_spd_rat, reqs):
 
 def make_stage_components(
     n_th, n_ze, P_bs, P_cc, P_cv,
-    spec_al=0.005, ok_margins=(0.91, 0.94, 1.045, 1.05),
+    spec_mult=1.0, spec_al=0.005, ok_margins=(0.91, 0.95, 1.03, 1.03),
     c2f_stride=4, use_dual_fe=False, fe_homotopy_al=1.0,
 ):
     """Active-row compressed Jacobian assembler and lightweight trial evaluator for a fixed-shape stage."""
@@ -626,6 +626,8 @@ def make_stage_components(
     sc_ids = jnp.arange(30, dtype=jnp.int32)[None, :]
     row_sc_off = jnp.arange(N_C0, dtype=jnp.int32) * 30
 
+    spec_nom_m = (jnp.float32(0.002 * spec_mult) * (_ns ** 2)).astype(jnp.float32)
+    spec_al_m = (jnp.float32(spec_al) * _m_wt).astype(jnp.float32)
     s_fe_dual = jnp.float32(1.0 / np.sqrt(2.0)) if use_dual_fe else jnp.float32(1.0)
     s_fe_al = jnp.float32((N_S / 256.0) ** (-0.50))
     s_cp_al = jnp.float32((N_S / 256.0) ** (-0.45))
@@ -995,7 +997,7 @@ def make_stage_components(
         A_cc2, g_cc2, r_cc2, J_cc2_buf, sel_cc2, can_cc2 = _cc_packed_term(sc2, p2, sc2_w, K_CC2)
 
         # ---- 5. Assemble normal equations & uniform cache/context ----
-        spec_r = jnp.where(al_b, jnp.float32(spec_al), jnp.float32(0.005)) * _m_wt
+        spec_r = jnp.where(al_b, spec_al_m, spec_nom_m)
         spec_v = jnp.broadcast_to(spec_r[None, None, :], (5, 3, 15)).reshape(225)
         spec2 = spec_v * spec_v
 
@@ -1113,7 +1115,7 @@ def make_stage_components(
         arc_base = jnp.where(al_b, jnp.float32(0.35), jnp.float32(0.30))
         r_arc_t = (arc_base * arc_scale) * (spd_rat_a - jnp.float32(1.0)) - (jnp.float32(2.0) * arc_scale) * jax.nn.relu(jnp.float32(0.18) - spd_rat_a)
 
-        spec_r = jnp.where(al_b, jnp.float32(spec_al), jnp.float32(0.005)) * _m_wt
+        spec_r = jnp.where(al_b, spec_al_m, spec_nom_m)
         spec_v = jnp.broadcast_to(spec_r[None, None, :], (5, 3, 15)).reshape(225)
         c_try = jnp.float32(0.5) * (
             jnp.sum(r_fe_t * r_fe_t)
@@ -1206,18 +1208,18 @@ eval_surf_30 = make_surf_geom(40, 21, stagger=False)
 eval_surf_30_dual = make_surf_geom(40, 20, stagger=True)
 
 eval_metrics_16, _ = make_metrics_checker(32, 96, 96, c2f_stride=2)
-eval_metrics_30, eval_cc_cp_30 = make_metrics_checker(64, 224, 336, c2f_stride=4)
+eval_metrics_30, eval_cc_cp_30 = make_metrics_checker(64, 224, 288, c2f_stride=4)
 
 s16_asm, s16_eval = make_stage_components(
-    16, 16, 20, 64, 96, spec_al=0.04, ok_margins=(0.86, 0.92, 1.05, 1.05),
+    16, 16, 20, 64, 96, spec_mult=1.0, spec_al=0.04, ok_margins=(0.86, 0.92, 1.05, 1.05),
     c2f_stride=1, use_dual_fe=False, fe_homotopy_al=2.2,
 )
 s24_asm, s24_eval = make_stage_components(
-    24, 24, 32, 80, 144, spec_al=0.015, ok_margins=(0.88, 0.93, 1.045, 1.045),
+    24, 24, 32, 80, 144, spec_mult=1.0, spec_al=0.015, ok_margins=(0.88, 0.93, 1.045, 1.045),
     c2f_stride=2, use_dual_fe=False, fe_homotopy_al=1.35,
 )
 s30_asm, s30_eval = make_stage_components(
-    40, 21, 64, 160, 336, spec_al=0.005, ok_margins=(0.91, 0.94, 1.04, 1.04),
+    40, 21, 64, 128, 288, spec_mult=0.3, spec_al=0.005, ok_margins=(0.91, 0.95, 1.03, 1.03),
     c2f_stride=4, use_dual_fe=True, fe_homotopy_al=1.0,
 )
 
@@ -1247,11 +1249,11 @@ w_cap = jnp.array([800.0, 800.0, 800.0, 800.0], jnp.float32)
 mu_max = jnp.array([0.16, 0.10, 0.10, 0.10], jnp.float32)
 thr_al = jnp.array([0.74, 1.065, 1.065, 0.925], jnp.float32)
 thr_wp1 = jnp.array([0.80, 1.050, 1.050, 0.940], jnp.float32)
-# Margins strictly inside feasibility on DESC-aligned (40x21+40x20, P_bs=64) + bidir cp + P_cc=224 midpoint + P_cv=336 + cusp:
-esc_margin = jnp.array([0.135, 0.050, 0.050, 0.090], jnp.float32)  # fe<=0.975, cc>=1.01, cp>=1.01, cv<=0.99
+# Margins strictly inside feasibility on DESC-aligned (40x21+40x20, P_bs=64) + bidir cp + P_cc=224 midpoint + P_cv=288 + cusp:
+esc_margin = jnp.array([0.135, 0.050, 0.050, 0.090], jnp.float32)  # fe<=0.975, cc>=1.010, cp>=1.010, cv<=0.990
 al_target = jnp.array([0.115, 0.035, 0.035, 0.065], jnp.float32)   # fe<=0.955, cc>=1.025, cp>=1.025, cv<=0.965
-att_stop = jnp.array([0.095, 0.025, 0.025, 0.050], jnp.float32)    # fe<=0.935, cc>=1.035, cp>=1.035, cv<=0.950
-in_stop_nom = jnp.array([0.080, 0.020, 0.020, 0.040], jnp.float32) # fe<=0.920, cc>=1.040, cp>=1.040, cv<=0.940
+att_stop = jnp.array([0.095, 0.035, 0.035, 0.060], jnp.float32)    # fe<=0.935, cc>=1.025, cp>=1.025, cv<=0.960
+in_stop_nom = jnp.array([0.080, 0.030, 0.030, 0.050], jnp.float32) # fe<=0.920, cc>=1.030, cp>=1.030, cv<=0.950
 in_stop_al = jnp.array([0.115, 0.035, 0.035, 0.065], jnp.float32)
 
 
