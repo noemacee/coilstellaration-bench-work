@@ -463,7 +463,7 @@ def main():
         return optax.apply_updates(p, ups), st, l, aux
 
     @jax.jit
-    def val_fn(p):
+    def val_batch_fn(p, b_r, b_z, b_q, b_nf, b_nc):
         def one(r, z, q, nf, nc_):
             R0 = jnp.maximum(jnp.abs(r[0, 4]), 0.1)
             rc_n, zs_n = (r / R0).reshape(45), (z / R0).reshape(45)
@@ -479,17 +479,29 @@ def main():
             ok0 = metrics_ok_x0_var(mc, mp, mv, mf, msr, q[:4])
             return v4, ok0
 
-        v4s, ok0s = jax.vmap(one)(va_brc, va_bzs, va_req, va_nfp, va_nc)
-        mx = jnp.max(v4s, axis=1)
-        s0 = jnp.mean(ok0s.astype(jnp.float32))
-        s0_l = jnp.mean(ok0s[:256].astype(jnp.float32))
-        s0_m = jnp.mean(ok0s[256:512].astype(jnp.float32))
-        s0_t = jnp.mean(ok0s[512:].astype(jnp.float32))
-        pm = jnp.mean((v4s <= 0.0).astype(jnp.float32), axis=0)
-        mlog = jnp.mean(jnp.log1p(jnp.maximum(mx, 0.0)))
-        ml_l = jnp.mean(jnp.log1p(jnp.maximum(mx[:256], 0.0)))
-        ml_m = jnp.mean(jnp.log1p(jnp.maximum(mx[256:512], 0.0)))
-        ml_t = jnp.mean(jnp.log1p(jnp.maximum(mx[512:], 0.0)))
+        return jax.vmap(one)(b_r, b_z, b_q, b_nf, b_nc)
+
+    def val_fn(p):
+        v4_chunks, ok_chunks = [], []
+        val_bs = 64
+        n_va = va_brc.shape[0]
+        for i in range(0, n_va, val_bs):
+            j = min(i + val_bs, n_va)
+            v4_c, ok_c = val_batch_fn(p, va_brc[i:j], va_bzs[i:j], va_req[i:j], va_nfp[i:j], va_nc[i:j])
+            v4_chunks.append(np.asarray(v4_c))
+            ok_chunks.append(np.asarray(ok_c))
+        v4s = np.concatenate(v4_chunks, axis=0)
+        ok0s = np.concatenate(ok_chunks, axis=0)
+        mx = np.max(v4s, axis=1)
+        s0 = float(np.mean(ok0s.astype(np.float32)))
+        s0_l = float(np.mean(ok0s[:256].astype(np.float32)))
+        s0_m = float(np.mean(ok0s[256:512].astype(np.float32)))
+        s0_t = float(np.mean(ok0s[512:].astype(np.float32)))
+        pm = np.mean((v4s <= 0.0).astype(np.float32), axis=0)
+        mlog = float(np.mean(np.log1p(np.maximum(mx, 0.0))))
+        ml_l = float(np.mean(np.log1p(np.maximum(mx[:256], 0.0))))
+        ml_m = float(np.mean(np.log1p(np.maximum(mx[256:512], 0.0))))
+        ml_t = float(np.mean(np.log1p(np.maximum(mx[512:], 0.0))))
         return s0, (s0_l, s0_m, s0_t), pm, mlog, (ml_l, ml_m, ml_t)
 
     out_pkl = Path(args.out) if args.out else (paths.CHECKPOINTS_DIR / "overnight_r04_var.pkl")
