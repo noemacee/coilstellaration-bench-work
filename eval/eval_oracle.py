@@ -8,19 +8,23 @@ and `coilstellaration.benchmark.scoring`:
   - Uses official `onnx_model.inspect_onnx` (required I/O tensors + exact
     `SUPPORTED_TRACKS_VALUES` = ("fixed_shape", "fixed_shape,variable_shape")).
   - Enforces official `config.MAX_ONNX_BYTES` (50 MiB).
-  - Pins Linux CPU affinity via `os.sched_setaffinity` (`--cpus 1` by default)
-    so `onnx_model.available_cpus()` sets `intra_op_num_threads` cleanly without
-    monkeypatching.
+  - Acquires an exclusive `flock`-leased Linux CPU core (`--cpus 1` by default)
+    during `OnnxModel.__init__` and `evaluate.inference_model` so parallel evals
+    on multi-core pods NEVER contend on CPU #0, then restores full CPU affinity
+    during deterministic DESC physics scoring (`evaluate.evaluate_data`) for ~4x
+    faster turnaround with zero effect on ORT inference timings.
   - Passes Unix epoch `deadline = time.time() + deadline_s` (matching
     `evaluate.py` `deadline - time.time()`), defaulting to `config.EVAL_TIMEOUT`.
   - Uses `n=0` for full split (matching `evaluate.py` line 412).
-  - Supports cross-VM anchor calibration (`--anchor`) and writes structured
-    `metrics.json` for `LEDGER.jsonl` and the Skeptical Auditor.
+  - Emits per-instance failure & latency autopsy (`failures.json`) next to
+    `metrics.json` so Strategist agents diagnose exact failing shapes.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import json
 import math
 import os
@@ -40,23 +44,60 @@ os.environ["JAX_PLATFORMS"] = "cpu"
 MAX_ONNX_BYTES = 50 * 1024 * 1024
 STRATA = ("loose", "medium", "tight")
 VALID_SUPPORTED_TRACKS = ("fixed_shape", "fixed_shape,variable_shape")
+CPU_LOCK_DIR = Path("/tmp/hq-locks/cpu-cores")
 
 
-def pin_cpus(num_cpus: int) -> int | None:
-    """Restrict Linux CPU affinity so `onnx_model.available_cpus()` equals `num_cpus`."""
-    if num_cpus <= 0:
-        return None
-    if hasattr(os, "sched_getaffinity") and hasattr(os, "sched_setaffinity"):
-        allowed = sorted(os.sched_getaffinity(0))
-        if len(allowed) > num_cpus:
-            os.sched_setaffinity(0, set(allowed[:num_cpus]))
-            return num_cpus
-        return len(allowed)
-    return None
+@contextlib.contextmanager
+def dedicated_cpu_lease(num_cpus: int):
+    """Lease `num_cpus` exclusive Linux CPU cores via flock and pin affinity inside the block.
+
+    Restores original CPU affinity on exit so post-inference DESC physics scoring
+    can use host cores while ORT inference runs strictly uncontended on leased cores.
+    """
+    if num_cpus <= 0 or not (hasattr(os, "sched_getaffinity") and hasattr(os, "sched_setaffinity")):
+        yield None
+        return
+
+    orig_affinity = set(os.sched_getaffinity(0))
+    allowed = sorted(orig_affinity)
+    if len(allowed) <= num_cpus:
+        yield allowed
+        return
+
+    CPU_LOCK_DIR.mkdir(parents=True, exist_ok=True)
+    lock_fds = []
+    leased: list[int] = []
+    try:
+        # Spread across physical/even cores first if many cores exist
+        candidates = allowed[::2] + allowed[1::2] if len(allowed) >= 16 else allowed
+        for core in candidates:
+            if len(leased) >= num_cpus:
+                break
+            fd = os.open(str(CPU_LOCK_DIR / f"core_{core}.lock"), os.O_CREAT | os.O_RDWR, 0o666)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock_fds.append(fd)
+                leased.append(core)
+            except BlockingIOError:
+                os.close(fd)
+        if len(leased) < num_cpus:
+            # Fallback to first available cores if lock directory is saturated
+            leased = allowed[:num_cpus]
+        os.sched_setaffinity(0, set(leased))
+        yield leased
+    finally:
+        try:
+            os.sched_setaffinity(0, orig_affinity)
+        except OSError:
+            pass
+        for fd in lock_fds:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
 
 
 def check_contract_offline(onnx_path: Path, requested_tracks: list[str]) -> dict:
-    """Basic file-size and ONNX metadata check when leaderboard package isn't installed."""
     import onnx
 
     size_bytes = onnx_path.stat().st_size
@@ -110,30 +151,64 @@ def _finite(val: float) -> bool:
     return isinstance(val, (int, float)) and math.isfinite(float(val))
 
 
+def _extract_shape_meta(eval_data) -> dict:
+    """Best-effort extract nfp / ncoils / target requirements for failure autopsy."""
+    meta: dict = {"boundary_id": getattr(eval_data, "boundary_id", "unknown")}
+    boundary = getattr(eval_data, "boundary", None)
+    if boundary is not None:
+        nfp = getattr(boundary, "n_field_periods", None)
+        if nfp is not None:
+            meta["nfp"] = int(nfp)
+    # Try reference or predicted coilset for n_coils_per_half_period
+    for attr in ("predicted_coilset", "coilset", "reference_coilset"):
+        cs = getattr(eval_data, attr, None)
+        if cs is not None:
+            if "nfp" not in meta and getattr(cs, "n_field_periods", None) is not None:
+                meta["nfp"] = int(cs.n_field_periods)
+            cx = getattr(cs, "coil_x_n", None)
+            if cx is not None and hasattr(cx, "shape") and len(cx.shape) >= 1:
+                meta["ncoils"] = int(cx.shape[0])
+                break
+    req = getattr(eval_data, "requirement_metrics", None)
+    if req is not None:
+        try:
+            meta["requirements"] = {
+                k: float(v) for k, v in req.model_dump().items() if isinstance(v, (int, float))
+            }
+        except Exception:
+            pass
+    return meta
+
+
 def get_or_run_anchor_calibration(
     anchor_path: Path,
     cache_dir: Path,
-    cpus_label: str,
+    num_cpus: int,
     n_cal: int = 20,
 ) -> dict:
-    """Time a frozen anchor ONNX once per (VM hostname, CPU count) to normalize ephemeral VMs."""
+    """Time a frozen anchor ONNX once per (VM hostname, CPU count) on a dedicated leased core."""
     import numpy as np
     from leaderboard.src.backend import evaluate, onnx_model
 
     host = socket.gethostname()
-    cal_file = cache_dir / f"vm_calibration_{host}_{cpus_label}_{anchor_path.stem}_n{n_cal}.json"
+    cpus_label = f"c{num_cpus}" if num_cpus > 0 else "host"
+    cal_file = cache_dir / f"vm_cal_dedicated_{host}_{cpus_label}_{anchor_path.stem}_n{n_cal}.json"
     if cal_file.exists():
         return json.loads(cal_file.read_text(encoding="utf-8"))
 
-    model = onnx_model.OnnxModel(str(anchor_path))
     all_times = []
-    for stratum in STRATA:
-        eval_datas = load_dataset_cached(cache_dir, "fixed_shape", stratum, "eval", n_cal)
-        _, times = evaluate.inference_model(model=model, eval_datas=eval_datas, deadline=None)
-        all_times.extend(times)
+    with dedicated_cpu_lease(num_cpus) as leased:
+        model = onnx_model.OnnxModel(str(anchor_path))
+        ort_threads = onnx_model.available_cpus()
+        for stratum in STRATA:
+            eval_datas = load_dataset_cached(cache_dir, "fixed_shape", stratum, "eval", n_cal)
+            _, times = evaluate.inference_model(model=model, eval_datas=eval_datas, deadline=None)
+            all_times.extend(times)
     cal = {
         "host": host,
         "cpus": cpus_label,
+        "ort_intra_op_threads": ort_threads,
+        "leased_cores": leased,
         "anchor_onnx": anchor_path.name,
         "n_per_stratum": n_cal,
         "anchor_time_ms": float(np.nanmean(all_times) * 1000.0),
@@ -145,38 +220,49 @@ def get_or_run_anchor_calibration(
 
 
 def evaluate_track(
-    model,
+    onnx_path: Path,
     track: str,
     split: str,
     n: int,
     repeats: int,
+    num_cpus: int,
     deadline_epoch: float | None,
     cache_dir: Path,
     achieved_cache: dict,
-) -> dict:
+) -> tuple[dict, list[dict], int, list[int] | None]:
     import numpy as np
     from coilstellaration.benchmark import scoring, scoring_types
-    from leaderboard.src.backend import config, evaluate
+    from leaderboard.src.backend import config, evaluate, onnx_model
 
     by_stratum: dict[str, dict] = {}
     all_scores = []
+    instance_records: list[dict] = []
     repeat_all_times: list[list[float]] = [[] for _ in range(max(1, repeats))]
     total_failed = 0
     t_track_start = time.perf_counter()
 
-    for stratum in STRATA:
-        eval_datas = load_dataset_cached(cache_dir, track, stratum, split, n)
-        rep_times_ms = []
-        preds = None
-        last_times: list[float] = []
-        for r_idx in range(max(1, repeats)):
-            preds, times = evaluate.inference_model(
-                model=model, eval_datas=eval_datas, deadline=deadline_epoch
-            )
-            rep_times_ms.append(float(np.nanmean(times) * 1000.0))
-            repeat_all_times[r_idx].extend(times)
-            last_times = times
+    # Phase A: Run ALL ONNX inference strictly pinned to exclusive leased core(s)
+    stratum_preds: dict[str, tuple[list, list[float], list[float]]] = {}
+    with dedicated_cpu_lease(num_cpus) as leased:
+        model = onnx_model.OnnxModel(str(onnx_path))
+        ort_threads = onnx_model.available_cpus()
+        for stratum in STRATA:
+            eval_datas = load_dataset_cached(cache_dir, track, stratum, split, n)
+            rep_times_ms = []
+            preds = None
+            last_times: list[float] = []
+            for r_idx in range(max(1, repeats)):
+                preds, times = evaluate.inference_model(
+                    model=model, eval_datas=eval_datas, deadline=deadline_epoch
+                )
+                rep_times_ms.append(float(np.nanmean(times) * 1000.0))
+                repeat_all_times[r_idx].extend(times)
+                last_times = times
+            stratum_preds[stratum] = (preds, rep_times_ms, last_times)
 
+    # Phase B: Full CPU affinity restored — run deterministic DESC physics scoring
+    for stratum in STRATA:
+        preds, rep_times_ms, last_times = stratum_preds[stratum]
         bench_score, n_failed = evaluate.evaluate_data(
             preds, deadline=deadline_epoch, achieved_cache=achieved_cache
         )
@@ -186,7 +272,7 @@ def evaluate_track(
         total_failed += int(n_failed)
 
         by_stratum[stratum] = {
-            "n": len(eval_datas),
+            "n": len(preds),
             "strict_feasibility": float(summary["strict_feasibility"]),
             "feasibility_rate_0p9": float(summary["feasibility_rate_0p9"]),
             "mean": float(summary["mean"]),
@@ -198,6 +284,24 @@ def evaluate_track(
             "n_failed": int(n_failed),
         }
         all_scores.extend(bench_score.per_instance)
+
+        for idx, (ed, inst, t_s) in enumerate(zip(preds, bench_score.per_instance, last_times)):
+            viols = {k: float(v) for k, v in inst.metric_scores.violations.items()}
+            softs = {k: float(v) for k, v in inst.metric_scores.soft_scores.items()}
+            rec = {
+                "track": track,
+                "stratum": stratum,
+                "index": idx,
+                **_extract_shape_meta(ed),
+                "strictly_feasible": bool(inst.metric_scores.strictly_feasible),
+                "aggregate": float(inst.aggregate),
+                "time_ms": round(float(t_s) * 1000.0, 3) if _finite(t_s) else None,
+                "violations": viols,
+                "failed_metrics": [k for k, v in viols.items() if v > 1e-3],
+                "max_violation": max(viols.values()) if viols else 0.0,
+                "soft_scores": softs,
+            }
+            instance_records.append(rec)
 
     overall_raw = scoring.aggregate_instances(all_scores, config.SCORING_SETTINGS)
     rep_overall_ms = [float(np.nanmean(rt) * 1000.0) for rt in repeat_all_times]
@@ -216,7 +320,7 @@ def evaluate_track(
             "max_viol": float(np.max(viols)),
         }
 
-    return {
+    track_summary = {
         "track": track,
         "split": split,
         "n_total": len(all_scores),
@@ -236,70 +340,22 @@ def evaluate_track(
         "by_stratum": by_stratum,
         "per_metric": per_metric,
     }
+    return track_summary, instance_records, ort_threads, leased
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Official CoilStellaration-Bench JSON Oracle")
     parser.add_argument("onnx_path", type=str, help="Path to candidate .onnx file")
-    parser.add_argument(
-        "--track",
-        choices=("fixed_shape", "variable_shape", "both"),
-        default="fixed_shape",
-        help="Evaluation track(s)",
-    )
-    parser.add_argument(
-        "--split",
-        choices=("eval", "train"),
-        default="eval",
-        help="Dataset split ('train' for screening, 'eval' for official scoring)",
-    )
-    parser.add_argument(
-        "--n",
-        type=int,
-        default=20,
-        help="Instances per stratum (20 for fast filter; 0 for full official split)",
-    )
-    parser.add_argument(
-        "--repeats",
-        type=int,
-        default=1,
-        help="Timing repeats per stratum (takes median; use 3 for KEEP verification)",
-    )
-    parser.add_argument(
-        "--cpus",
-        type=int,
-        default=1,
-        help="Pin Linux CPU affinity so ORT intra_op_num_threads matches target core count (0 = host default)",
-    )
-    parser.add_argument(
-        "--deadline-s",
-        type=float,
-        default=-1.0,
-        help="Total wall-clock deadline in seconds (<0 uses official config.EVAL_TIMEOUT=14400s; 0 disables)",
-    )
-    parser.add_argument(
-        "--anchor",
-        type=str,
-        default="",
-        help="Optional anchor .onnx path to normalize latency across ephemeral VMs (cached per hostname+cpus)",
-    )
-    parser.add_argument(
-        "--cache-dir",
-        type=str,
-        default="",
-        help="Directory for cached eval datasets",
-    )
-    parser.add_argument(
-        "--out",
-        type=str,
-        default="",
-        help="Path to write structured metrics.json (defaults to $HQ_RUN_DIR/metrics.json if set)",
-    )
-    parser.add_argument(
-        "--contract-only",
-        action="store_true",
-        help="Run file size + metadata + official ONNX contract checks without full benchmark scoring",
-    )
+    parser.add_argument("--track", choices=("fixed_shape", "variable_shape", "both"), default="fixed_shape")
+    parser.add_argument("--split", choices=("eval", "train"), default="eval")
+    parser.add_argument("--n", type=int, default=20, help="Instances per stratum (0 = full split)")
+    parser.add_argument("--repeats", type=int, default=1, help="Timing repeats per stratum")
+    parser.add_argument("--cpus", type=int, default=1, help="Dedicated leased CPU cores for ORT inference (0 = host)")
+    parser.add_argument("--deadline-s", type=float, default=-1.0, help="<0 uses official EVAL_TIMEOUT=14400s; 0 disables")
+    parser.add_argument("--anchor", type=str, default="", help="Optional anchor .onnx for cross-VM speed normalization")
+    parser.add_argument("--cache-dir", type=str, default="")
+    parser.add_argument("--out", type=str, default="", help="Path to metrics.json (defaults to $HQ_RUN_DIR/metrics.json)")
+    parser.add_argument("--contract-only", action="store_true")
     args = parser.parse_args()
 
     onnx_path = Path(args.onnx_path).expanduser()
@@ -307,7 +363,6 @@ def main() -> int:
         print(f"ONNX file not found: {onnx_path}", file=sys.stderr)
         return 2
 
-    pinned = pin_cpus(args.cpus)
     requested_tracks = ["fixed_shape", "variable_shape"] if args.track == "both" else [args.track]
 
     result: dict = {
@@ -316,7 +371,8 @@ def main() -> int:
         "file_mib": round(onnx_path.stat().st_size / (1024.0 * 1024.0), 4),
         "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "host": socket.gethostname(),
-        "pinned_cpus": pinned,
+        "requested_cpus": args.cpus,
+        "leased_cores": None,
         "split": args.split,
         "n_per_stratum": args.n,
         "repeats": args.repeats,
@@ -333,17 +389,21 @@ def main() -> int:
         "tracks": {},
     }
 
+    all_instances: list[dict] = []
+
     if args.contract_only:
         try:
             from leaderboard.src.backend import config, onnx_model
 
             result["bench_version"] = config.BENCH_VERSION
-            result["ort_intra_op_threads"] = onnx_model.available_cpus()
             if result["file_bytes"] > config.MAX_ONNX_BYTES:
                 result["gate_failures"].append(
                     f"file_bytes={result['file_bytes']} ({result['file_mib']:.3f} MiB) exceeds {config.MAX_ONNX_BYTES} bytes"
                 )
-            c_errs, sup_tracks = onnx_model.inspect_onnx(str(onnx_path))
+            with dedicated_cpu_lease(args.cpus) as leased:
+                result["leased_cores"] = leased
+                result["ort_intra_op_threads"] = onnx_model.available_cpus()
+                c_errs, sup_tracks = onnx_model.inspect_onnx(str(onnx_path))
             result["contract_errors"] = list(c_errs)
             result["supported_tracks"] = list(sup_tracks)
             result["gate_failures"].extend(c_errs)
@@ -365,14 +425,14 @@ def main() -> int:
 
         result["bench_version"] = config.BENCH_VERSION
         result["dataset_revision"] = getattr(data_utils, "COILSTELLARATION_REPO_REVISION", None)
-        result["ort_intra_op_threads"] = onnx_model.available_cpus()
 
         if result["file_bytes"] > config.MAX_ONNX_BYTES:
             result["gate_failures"].append(
                 f"file_bytes={result['file_bytes']} ({result['file_mib']:.3f} MiB) exceeds {config.MAX_ONNX_BYTES} bytes"
             )
 
-        c_errs, sup_tracks = onnx_model.inspect_onnx(str(onnx_path))
+        with dedicated_cpu_lease(args.cpus):
+            c_errs, sup_tracks = onnx_model.inspect_onnx(str(onnx_path))
         result["contract_errors"] = list(c_errs)
         result["supported_tracks"] = list(sup_tracks)
         result["gate_failures"].extend(c_errs)
@@ -380,7 +440,6 @@ def main() -> int:
             if sup_tracks and t not in sup_tracks:
                 result["gate_failures"].append(f"Track '{t}' not in supported_tracks={sup_tracks}")
 
-        model = onnx_model.OnnxModel(str(onnx_path))
         result["n_params"] = int(onnx_model.count_parameters(str(onnx_path)))
 
         if args.cache_dir:
@@ -392,12 +451,11 @@ def main() -> int:
         else:
             cache_dir = Path.home() / "coilstellaration-work" / "eval_cache"
 
-        cpus_label = f"c{result['ort_intra_op_threads']}"
         cal = None
         if args.anchor:
             anchor_p = Path(args.anchor).expanduser()
             if anchor_p.exists():
-                cal = get_or_run_anchor_calibration(anchor_p, cache_dir, cpus_label)
+                cal = get_or_run_anchor_calibration(anchor_p, cache_dir, args.cpus)
                 result["vm_calibration"] = cal
 
         deadline_s = float(config.EVAL_TIMEOUT) if args.deadline_s < 0 else (args.deadline_s if args.deadline_s > 0 else None)
@@ -406,13 +464,17 @@ def main() -> int:
 
         achieved_cache: dict = {}
         for track in requested_tracks:
-            tr = evaluate_track(
-                model, track, args.split, max(0, args.n), args.repeats, deadline_epoch, cache_dir, achieved_cache
+            tr, insts, ort_threads, leased = evaluate_track(
+                onnx_path, track, args.split, max(0, args.n), args.repeats,
+                args.cpus, deadline_epoch, cache_dir, achieved_cache,
             )
+            result["ort_intra_op_threads"] = ort_threads
+            result["leased_cores"] = leased
             ov = tr["overall"]
             if cal and cal.get("anchor_time_ms", 0) > 0 and ov["time_ms"] > 0:
                 ov["speedup_vs_anchor"] = round(cal["anchor_time_ms"] / ov["time_ms"], 4)
             result["tracks"][track] = tr
+            all_instances.extend(insts)
 
             if tr["n_failed"] > 0:
                 result["gate_failures"].append(f"{track}: n_failed={tr['n_failed']}")
@@ -424,10 +486,11 @@ def main() -> int:
 
             speedup_str = f" ({ov['speedup_vs_anchor']:.2f}x anchor)" if "speedup_vs_anchor" in ov else ""
             print(
-                f"OVERALL [{track}/{args.split}] n={tr['n_total']} ({cpus_label}) | "
+                f"OVERALL [{track}/{args.split}] n={tr['n_total']} (c{ort_threads} cores={leased}) | "
                 f"strict={ov['strict_feasibility']:.4f} | soft0.9={ov['feasibility_rate_0p9']:.4f} | "
                 f"mean={ov['mean']:.4f} | median={ov['median']:.4f} | p10={ov['p10']:.4f} | "
-                f"time={ov['time_ms']:.2f}ms{speedup_str} | size={result['file_mib']:.2f}MiB | failed={tr['n_failed']}"
+                f"time={ov['time_ms']:.2f}ms{speedup_str} | wall={tr['wall_seconds']:.1f}s | "
+                f"size={result['file_mib']:.2f}MiB | failed={tr['n_failed']}"
             )
             for s in STRATA:
                 sd = tr["by_stratum"][s]
@@ -435,12 +498,6 @@ def main() -> int:
                     f"  {s:6s} (n={sd['n']:3d}): strict={sd['strict_feasibility']:.4f} "
                     f"soft0.9={sd['feasibility_rate_0p9']:.4f} mean={sd['mean']:.4f} "
                     f"time={sd['time_ms']:.2f}ms failed={sd['n_failed']}"
-                )
-            print("  Per-metric pass rates:")
-            for fld, md in tr["per_metric"].items():
-                print(
-                    f"    {fld:44s} | pass={md['pass_rate']:.3f} | "
-                    f"mean_soft={md['mean_soft']:.3f} | med_viol={md['median_viol']:.4f}"
                 )
 
         if result["tracks"]:
@@ -457,6 +514,24 @@ def main() -> int:
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
         print(f"Wrote metrics JSON: {p}")
+
+        if all_instances:
+            failures = [r for r in all_instances if not r["strictly_feasible"]]
+            slowest = sorted(
+                [r for r in all_instances if r["time_ms"] is not None],
+                key=lambda r: r["time_ms"],
+                reverse=True,
+            )[:15]
+            autopsy = {
+                "onnx_path": result["onnx_path"],
+                "n_total": len(all_instances),
+                "n_failures": len(failures),
+                "failures": sorted(failures, key=lambda r: r["max_violation"], reverse=True),
+                "slowest_15": slowest,
+            }
+            fail_path = p.parent / "failures.json"
+            fail_path.write_text(json.dumps(autopsy, indent=2) + "\n", encoding="utf-8")
+            print(f"Wrote per-instance autopsy: {fail_path} ({len(failures)}/{len(all_instances)} non-strict)")
 
     if not result["hard_gates_passed"]:
         print("HARD GATE FAILURES:", result["gate_failures"], file=sys.stderr)

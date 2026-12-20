@@ -491,6 +491,11 @@ if __name__ == "__main__":
     compress_fp16_rec(m.graph)
 
     m.metadata_props.append(onnx.StringStringEntryProto(key="supported_tracks", value="fixed_shape,variable_shape"))
-    out = "/home/noe/coilstellaration-work/fresh_lm_var_v19.onnx"
+    import argparse
+    _ap = argparse.ArgumentParser(add_help=False)
+    _ap.add_argument("--out", type=str, default="")
+    _a, _ = _ap.parse_known_args()
+    out = _a.out or os.environ.get("HQ_ONNX_OUT") or str(Path(os.environ.get("HQ_ARTIFACTS_DIR", Path.home() / "coilstellaration-work")) / "onnx" / "fresh_lm_var_candidate.onnx")
+    Path(out).parent.mkdir(parents=True, exist_ok=True)
     onnx.save(m, out)
     print(f"Saved {out}: {os.path.getsize(out)/1e6:.2f} MB", flush=True)
