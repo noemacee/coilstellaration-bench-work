@@ -14,11 +14,11 @@ N_MAX = 8
 
 
 def make_stage_gpu(s_b, n_b, n_th, n_ze, P_bs, P_cc, P_cv):
-    """Exact export_fresh_lm_var_v19 physics with equilibrated dense solve for fast GPU vmap."""
+    """Exact export_universal_solver physics with equilibrated dense solve for fast GPU vmap."""
     import jax
     import jax.numpy as jnp
     from test_fresh_lm_var import coil_basis
-    from export_fresh_lm_var_v19 import _seg_proj_bidir_1d, _surf_cell_proj, closest_cp_cc_top2
+    from export_universal_solver import _seg_proj_bidir_1d, _surf_cell_proj, closest_cp_cc_top2
     B_bs, dB_bs, _, dt_bs = coil_basis(P_bs)
     B_bs_T = B_bs.T
     dB_bs_dt_T = (dB_bs * dt_bs).T
@@ -247,7 +247,7 @@ def make_teacher_solver_gpu(s_b, n_b, nn_params):
     import jax.numpy as jnp
     from train_coil_equiv_var import forward_var
     from test_fresh_lm_var import smooth_offset_init_var
-    from export_fresh_lm_var_v19 import (
+    from export_universal_solver import (
         eval_surf_16, eval_surf_24, eval_surf_30, make_viol4_b, smooth_circ_init_var, sym_mats_b,
     )
     s16 = make_stage_gpu(s_b, n_b, 16, 16, 20, 64, 96)
@@ -641,7 +641,7 @@ def generate_via_onnx_parallel(args, dv, tr, t0):
     import jax
     import jax.numpy as jnp
     from train_coil_equiv_var import make_var_tokens
-    from export_fresh_lm_var_v19 import (
+    from export_universal_solver import (
         esc_margin, make_metrics_checker_b, make_surf_geom, metrics_to_viol4_var, sym_mats_b,
     )
     Path("/tmp/hq-jax-cache").mkdir(parents=True, exist_ok=True)

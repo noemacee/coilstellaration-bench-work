@@ -16,15 +16,11 @@ EVAL_ORACLE = REPO_DIR / "eval" / "eval_oracle.py"
 
 ACTIVE_FILES = [
     REPO_DIR / "paths.py",
-    REPO_DIR / "export_fresh_lm_fixed.py",
-    REPO_DIR / "export_fresh_lm_fixed_v32.py",
-    REPO_DIR / "export_fresh_lm_var_v19.py",
-    REPO_DIR / "train_l2o_fixed_v2.py",
-    REPO_DIR / "export_l2o_fixed_v2.py",
-    REPO_DIR / "train_v23_distill.py",
-    REPO_DIR / "train_var_v9_distill.py",
-    REPO_DIR / "gen_lm_teacher_var_v2.py",
-    REPO_DIR / "export_var_v9_nn.py",
+    REPO_DIR / "export_fixed_solver.py",
+    REPO_DIR / "export_universal_solver.py",
+    REPO_DIR / "train_fixed_warmstart.py",
+    REPO_DIR / "train_universal_warmstart.py",
+    REPO_DIR / "generate_teachers.py",
     EVAL_ORACLE,
     REPO_DIR / "eval" / "gpu_probe.py",
 ]

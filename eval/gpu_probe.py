@@ -6,15 +6,15 @@ before spending time on full jax2onnx tracing + 1-core ORT evaluation.
 
 Usage examples:
   # Probe variable_shape tight stratum on GPU with exact DESC scoring:
-  python3 eval/gpu_probe.py --module export_fresh_lm_var_v19 --fn solve_full \
+  python3 eval/gpu_probe.py --module export_universal_solver --fn solve_full \
       --track variable_shape --stratum tight --n 20 --desc
 
-  # Probe only the 5 failing tight indices (super fast ~15s):
-  python3 eval/gpu_probe.py --module export_fresh_lm_var_v19 --fn solve_full \
+  # Probe only a specific subset of failing tight indices:
+  python3 eval/gpu_probe.py --module export_universal_solver --fn solve_full \
       --track variable_shape --stratum tight --n 20 --indices 2,3,6,13,17 --desc
 
   # Probe fixed_shape with jax.vmap batching on GPU:
-  python3 eval/gpu_probe.py --module export_fresh_lm_fixed --fn solve_full \
+  python3 eval/gpu_probe.py --module export_fixed_solver --fn solve_full \
       --track fixed_shape --stratum all --n 20 --vmap --desc
 """
 
@@ -55,7 +55,7 @@ def load_cached(cache_dir: Path, track: str, stratum: str, split: str, n: int):
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Fast GPU JAX/vmap diagnostic probe")
-    parser.add_argument("--module", required=True, help="Python module name inside repo/ (e.g. export_fresh_lm_var_v19)")
+    parser.add_argument("--module", required=True, help="Python module name inside repo/ (e.g. export_universal_solver)")
     parser.add_argument("--fn", default="solve_full", help="Solver function name in module")
     parser.add_argument("--track", choices=("fixed_shape", "variable_shape"), default="variable_shape")
     parser.add_argument("--stratum", choices=("all", "loose", "medium", "tight"), default="tight")

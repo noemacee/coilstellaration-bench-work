@@ -18,7 +18,7 @@ paths.ensure_lib_on_path()
 
 from train_coil_equiv_var import N_MAX, S_MAX, forward_var, init_var, make_var_tokens
 from test_fresh_lm_var import coil_basis
-from export_fresh_lm_var_v19 import (
+from export_universal_solver import (
     _biotsavart_eval_surf,
     _biotsavart_prep_var,
     _effective_geom_reqs,
@@ -33,7 +33,7 @@ from export_fresh_lm_var_v19 import (
     metrics_to_viol4_var,
     sym_mats_b,
 )
-from gen_lm_teacher_var_v2 import augment_fatness, sample_reqs_stratified
+from generate_teachers import augment_fatness, sample_reqs_stratified
 
 
 def _clamp_reqs_nn(reqs):
