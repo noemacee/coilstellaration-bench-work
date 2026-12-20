@@ -376,6 +376,14 @@ def main() -> int:
         try:
             import desc
             desc.set_device("gpu")
+            import jax
+            Path("/tmp/hq-jax-cache").mkdir(parents=True, exist_ok=True)
+            jax.config.update("jax_compilation_cache_dir", "/tmp/hq-jax-cache")
+            # Initialize CUDA backend BEFORE importing leaderboard/onnxruntime,
+            # which otherwise resets JAX backend discovery to CPU.
+            _devs = jax.devices()
+            if args.desc_device == "gpu" and not any(d.platform == "gpu" for d in _devs):
+                raise RuntimeError(f"Requested --desc-device gpu, got {_devs}")
         except Exception:
             if args.desc_device == "gpu":
                 raise

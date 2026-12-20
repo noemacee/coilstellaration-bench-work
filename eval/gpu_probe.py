@@ -75,16 +75,23 @@ def main() -> int:
         try:
             import desc
             desc.set_device("gpu")
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[WARN] desc.set_device('gpu') failed: {exc}", file=sys.stderr, flush=True)
 
     import jax
     import jax.numpy as jnp
     import numpy as np
+
+    Path("/tmp/hq-jax-cache").mkdir(parents=True, exist_ok=True)
+    jax.config.update("jax_compilation_cache_dir", "/tmp/hq-jax-cache")
+
+    # Initialize CUDA backend BEFORE importing coilstellaration/leaderboard/onnxruntime
+    # so JAX stays locked on CudaDevice(id=0).
+    _devs = jax.devices()
     from coilstellaration.benchmark import scoring, scoring_types
     from leaderboard.src.backend import config, evaluate, marshal
 
-    print(f"gpu_probe devices: {jax.devices()}", flush=True)
+    print(f"gpu_probe devices: {_devs}", flush=True)
     mod = importlib.import_module(args.module)
     fn = getattr(mod, args.fn)
 
