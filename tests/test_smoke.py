@@ -23,6 +23,7 @@ ACTIVE_FILES = [
     REPO_DIR / "generate_teachers.py",
     EVAL_ORACLE,
     REPO_DIR / "eval" / "gpu_probe.py",
+    REPO_DIR / "eval" / "research_bench.py",
 ]
 
 
@@ -54,7 +55,7 @@ class TestProximaSmoke(unittest.TestCase):
         stdlib = set(getattr(sys, "stdlib_module_names", set())) | {"__future__", "builtins"}
         external_allowed = stdlib | {
             "jax", "jax2onnx", "numpy", "onnx",
-            "onnxruntime", "optax", "scipy", "coilstellaration", "leaderboard", "yaml", "desc",
+            "onnxruntime", "optax", "scipy", "coilstellaration", "constellaration", "leaderboard", "yaml", "desc",
         }
         missing = []
         for path in ACTIVE_FILES:
