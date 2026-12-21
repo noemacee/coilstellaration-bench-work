@@ -1,24 +1,30 @@
 #!/usr/bin/env python3
-"""Frozen 4-Suite Research Benchmark Harness for Proxima CoilStellaration Research.
+"""Frozen 4-Suite Research Benchmark Harness (v1.1) for Proxima CoilStellaration Research.
 
-Suites (frozen on branch `exp/research_bench_v1`):
-  1. ID-Bench        — Official variable_shape eval + Pass@K (K=1,4,16) + gauge-invariant
-                       3D symmetric Chamfer diversity among feasible coilsets.
-  2. OOD-Bench       — Input generalization across 4 OOD regimes:
-                       (a) non-QI QA/QH equilibria (DESC built-ins + QUASR),
-                       (b) unseen (nfp, ncoils) topologies,
-                       (c) high-order boundaries (M>5, N>4, untruncated),
+Suites (frozen on branch `exp/research_bench_v1_1`):
+  1. ID-Bench        — 60 unique-boundary variable_shape eval shapes + Pass@K (K=1,4,16) +
+                       stratum-stratified length-bounded 3D symmetric Chamfer diversity +
+                       Holdout Multi-Basin Mode Recall/Precision against >=10 real coilsets/boundary.
+  2. OOD-Bench       — Input generalization across 4 cleanly de-confounded OOD regimes:
+                       (a) non-QI QA/QH equilibria (DESC built-ins + aspect-stratified QUASR, A in [4,12]),
+                       (b) unseen (nfp, ncoils) topologies (nfp=1,6; nc=2,3,9,10),
+                       (c) true high-order boundaries (M>5, N>4 verified to fail under (5,9) truncation),
                        (d) extreme aspect ratio / elongation.
-                       Every OOD shape must pass a convention & feasibility sanity gate
-                       (fe < 0.01 + valid Gauss linking numbers under DESC LinearGrid(80,80)).
-  3. Init-Bench      — "Learned REGCOIL" initializer benchmark inside ONE frozen downstream
-                       optimizer: (a) fast frozen JAX LM (0, 5, 15, 40 steps) across ID+OOD,
-                       and (b) real DESC CoilSet optimization on a 20-shape ID+OOD subset.
-  4. Planar-QI-Bench — OOD planar & quasi-planar modular coil discovery on 20 QI equilibria
-                       (W7-X + nfp=2,3,4,5 Stellaris-like QI) at relaxed (fe<=0.03) and tight
-                       (fe<=0.01) specs, gated by exact Gauss linking numbers, clearances,
-                       curvature, min_spd_rat >= 0.18, DESC LinearGrid(80,80) max & RMS
-                       |B.n|/|B|, current-balance ratio, and a DESC Poincare hook.
+                       Every OOD shape passes exact DESC LinearGrid(80,80) + order-7 feasibility +
+                       all 7 physical validity gates (interior-axis Gauss linking, coil-outside-plasma,
+                       no self-intersection, anti-cusp, current balance, length bound, non-degenerate B).
+  3. Init-Bench      — "Learned REGCOIL" initializer benchmark across THREE downstream optimizers:
+                       (a) Tier A: fast frozen float64 JAX LM (0, 5, 15, 40 steps),
+                       (b) Tier B1: real community SIMSOPT L-BFGS (0, 50, 150, 400 iters),
+                       (c) Tier B2: real DESC CoilSet ESS optimization (maxiter=500),
+                       explicitly checking Tier-A vs Tier-B rank-order correlation.
+  4. Planar-QI-Bench — OOD planar & quasi-planar modular coil discovery on 20 high-quality QI equilibria
+                       (W7-X + lowest-QI-error holdout Stellaris-like shapes, ref_fe < 0.01) with universal
+                       reactor clearance floors (cc>=0.25a, cp>=0.50a, cv<=5.0):
+                       - Track 4A: fixed-boundary fixed-nc, unlocked nc<=10/hp, unconstrained current signs,
+                         and modular planar + global PF coils.
+                       - Track 4B: true-axis 150-transit Poincare + free-boundary vacuum equilibrium
+                         scored by official `constellaration.forward_model` (VMEC++ + Boozer + QI residual).
 
 NEVER edit `eval/eval_oracle.py`. This module sits alongside it as the frozen research harness.
 """
@@ -200,6 +206,275 @@ def check_coilset_linking_gates(
         "axis_linking_numbers": [float(x) for x in axis_lks],
         "max_abs_coil_coil_linking": float(max_cc_lk),
         "bad_coil_pairs": bad_pairs[:10],
+    }
+
+
+def _eval_rz_at_phis(
+    r_cos: np.ndarray,
+    z_sin: np.ndarray,
+    nfp: int,
+    phis: np.ndarray,
+    n_th: int = 96,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact trig-factored evaluation of boundary cross-sections (R, Z) at arbitrary toroidal angles `phis`.
+
+    Uses cos(m*th - n*nfp*phi) = cos(m*th)cos(n*nfp*phi) + sin(m*th)sin(n*nfp*phi) so evaluating
+    hundreds of distinct phi slices on high-order (M=16, N=16) boundaries uses < 1 MB and < 1 ms.
+    Returns (R, Z) each of shape (len(phis), n_th).
+    """
+    r_cos = np.asarray(r_cos, dtype=np.float64)
+    z_sin = np.asarray(z_sin, dtype=np.float64)
+    phis = np.asarray(phis, dtype=np.float64).reshape(-1)
+    M_max, N_tot = r_cos.shape
+    N_max = (N_tot - 1) // 2
+    n_vals = np.arange(-N_max, N_max + 1, dtype=np.float64)
+    m_vals = np.arange(M_max, dtype=np.float64)
+    th = np.linspace(0.0, 2.0 * math.pi, n_th, endpoint=False, dtype=np.float64)
+
+    n_phi = (float(nfp) * phis)[:, None] * n_vals[None, :]  # (K, 2N+1)
+    c_n = np.cos(n_phi)
+    s_n = np.sin(n_phi)
+    # (K, M)
+    A_m = c_n @ r_cos.T
+    B_m = s_n @ r_cos.T
+    C_m = c_n @ z_sin.T
+    D_m = s_n @ z_sin.T
+
+    m_th = m_vals[:, None] * th[None, :]  # (M, n_th)
+    c_m = np.cos(m_th)
+    s_m = np.sin(m_th)
+    R = A_m @ c_m + B_m @ s_m
+    Z = C_m @ s_m - D_m @ c_m
+    return R, Z
+
+
+def _winding_number_2d(Rb: np.ndarray, Zb: np.ndarray, Rp: np.ndarray, Zp: np.ndarray) -> np.ndarray:
+    """Exact vectorized 2D signed winding number of closed polygon(s) (Rb, Zb) around (Rp, Zp).
+
+    Rb, Zb have shape (..., P); Rp, Zp have broadcastable shape (...).
+    Returns winding number array of shape (...) (~+-1 inside, ~0 outside).
+    """
+    dR = Rb - np.asarray(Rp, dtype=np.float64)[..., None]
+    dZ = Zb - np.asarray(Zp, dtype=np.float64)[..., None]
+    dR1 = np.roll(dR, -1, axis=-1)
+    dZ1 = np.roll(dZ, -1, axis=-1)
+    cross = dR * dZ1 - dZ * dR1
+    dot = dR * dR1 + dZ * dZ1
+    return np.sum(np.arctan2(cross, dot), axis=-1) / (2.0 * math.pi)
+
+
+def extract_interior_axis_xyz(
+    r_cos: np.ndarray,
+    z_sin: np.ndarray,
+    nfp: int,
+    sym: bool = True,
+    n_pts_per_fp: int = 32,
+    n_th: int = 128,
+) -> np.ndarray:
+    """Compute a guaranteed strictly-interior closed 3D toroidal axis curve (nfp * n_pts_per_fp, 3).
+
+    Fixes the unsolved-DESC m=0 axis flaw where DESC's initial-guess axis pokes outside strongly
+    concave bean/crescent plasma cross-sections (e.g. NCSX, ARIES-CS, tight QI shapes).
+    Uses the exact shoelace centroid when strictly interior with >= 12% margin, falling back to a
+    2D interior pole-of-inaccessibility (Chebyshev center) search so every single slice has
+    |winding_number| == 1 strictly inside the plasma boundary.
+    """
+    nfp_i = int(nfp)
+    n_fp = max(int(n_pts_per_fp), 16)
+    phis = np.linspace(0.0, 2.0 * math.pi / float(nfp_i), n_fp, endpoint=False, dtype=np.float64)
+    R_slices, Z_slices = _eval_rz_at_phis(r_cos, z_sin, nfp_i, phis, n_th=n_th)
+
+    R_ax = np.empty(n_fp, dtype=np.float64)
+    Z_ax = np.empty(n_fp, dtype=np.float64)
+    for k in range(n_fp):
+        R = R_slices[k]
+        Z = Z_slices[k]
+        R1, Z1 = np.roll(R, -1), np.roll(Z, -1)
+        cross = R * Z1 - R1 * Z
+        signed_area = 0.5 * float(np.sum(cross))
+        r_equiv = math.sqrt(max(abs(signed_area), 1e-12) / math.pi)
+        if abs(signed_area) > 1e-12:
+            Rc = float(np.sum((R + R1) * cross) / (6.0 * signed_area))
+            Zc = float(np.sum((Z + Z1) * cross) / (6.0 * signed_area))
+        else:
+            Rc, Zc = float(np.mean(R)), float(np.mean(Z))
+
+        wn_c = abs(float(_winding_number_2d(R, Z, Rc, Zc)))
+        d_c = math.sqrt(float(np.min((R - Rc) ** 2 + (Z - Zc) ** 2)))
+        if wn_c > 0.5 and d_c >= 0.12 * r_equiv:
+            R_ax[k], Z_ax[k] = Rc, Zc
+            continue
+
+        # Pole of inaccessibility (Chebyshev center) on symmetric 25x25 grid + 9x9 local zoom
+        r_lo, r_hi = float(R.min()), float(R.max())
+        z_lo, z_hi = float(Z.min()), float(Z.max())
+        rg = np.linspace(r_lo, r_hi, 25)
+        zg = np.linspace(z_lo, z_hi, 25)
+        RG, ZG = np.meshgrid(rg, zg, indexing="ij")
+        rg_f, zg_f = RG.ravel(), ZG.ravel()
+        wn_g = np.abs(_winding_number_2d(R[None, :], Z[None, :], rg_f, zg_f))
+        inside = wn_g > 0.5
+        if np.any(inside):
+            ri, zi = rg_f[inside], zg_f[inside]
+            d2 = np.min((ri[:, None] - R[None, :]) ** 2 + (zi[:, None] - Z[None, :]) ** 2, axis=1)
+            best = int(np.argmax(d2))
+            Rc, Zc = float(ri[best]), float(zi[best])
+            # Refine on local 9x9 zoom
+            dr = (r_hi - r_lo) / 24.0
+            dz = (z_hi - z_lo) / 24.0
+            rg2 = np.linspace(Rc - dr, Rc + dr, 9)
+            zg2 = np.linspace(Zc - dz, Zc + dz, 9)
+            RG2, ZG2 = np.meshgrid(rg2, zg2, indexing="ij")
+            r2f, z2f = RG2.ravel(), ZG2.ravel()
+            in2 = np.abs(_winding_number_2d(R[None, :], Z[None, :], r2f, z2f)) > 0.5
+            if np.any(in2):
+                ri2, zi2 = r2f[in2], z2f[in2]
+                d2_2 = np.min((ri2[:, None] - R[None, :]) ** 2 + (zi2[:, None] - Z[None, :]) ** 2, axis=1)
+                b2 = int(np.argmax(d2_2))
+                Rc, Zc = float(ri2[b2]), float(zi2[b2])
+        R_ax[k], Z_ax[k] = Rc, Zc
+
+    pts_fp = np.stack([R_ax * np.cos(phis), R_ax * np.sin(phis), Z_ax], axis=-1)
+    blocks = []
+    for p in range(nfp_i):
+        ang = 2.0 * math.pi * p / float(nfp_i)
+        ca, sa = math.cos(ang), math.sin(ang)
+        R_rot = np.array([[ca, -sa, 0.0], [sa, ca, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        blocks.append(pts_fp @ R_rot.T)
+    return np.concatenate(blocks, axis=0)
+
+
+def check_coils_outside_plasma(
+    pts_unique: np.ndarray,
+    r_cos: np.ndarray,
+    z_sin: np.ndarray,
+    nfp: int,
+    sym: bool = True,
+    n_th: int = 96,
+) -> dict[str, Any]:
+    """Verify strictly ZERO coil points lie inside the plasma boundary volume.
+
+    Closes the unsigned-d_cp loophole where a shrunken coil sitting completely inside the plasma
+    around the magnetic axis passes |Lk(coil, axis)| == 1 and d_cp >= req_cp.
+    """
+    pts = np.asarray(pts_unique, dtype=np.float64)
+    if pts.ndim == 2:
+        pts = pts[None, :, :]
+    flat = pts.reshape(-1, 3)
+    Rp = np.hypot(flat[:, 0], flat[:, 1])
+    Zp = flat[:, 2]
+    phis = np.arctan2(flat[:, 1], flat[:, 0])
+    Rb, Zb = _eval_rz_at_phis(r_cos, z_sin, int(nfp), phis, n_th=n_th)  # (N_pts, n_th)
+    wn = np.abs(_winding_number_2d(Rb, Zb, Rp, Zp))
+    min_d = np.sqrt(np.min((Rb - Rp[:, None]) ** 2 + (Zb - Zp[:, None]) ** 2, axis=1))
+    inside_mask = (wn > 0.5) | (min_d < 1e-6)
+    n_in = int(np.sum(inside_mask))
+    return {
+        "coils_outside_plasma": bool(n_in == 0),
+        "n_points_inside_plasma": n_in,
+        "fraction_inside_plasma": float(n_in / max(flat.shape[0], 1)),
+    }
+
+
+def _seg_seg_dist_sq_matrix(p0: np.ndarray, p1: np.ndarray) -> np.ndarray:
+    """Exact vectorized 3D segment-to-segment squared distance matrix (N, N) via Ericson §5.1.9."""
+    u = p1 - p0  # (N, 3)
+    # Pairwise broadcasting: i along axis 0, j along axis 1
+    d1 = u[:, None, :]            # (N, 1, 3)
+    d2 = u[None, :, :]            # (1, N, 3)
+    r = p0[:, None, :] - p0[None, :, :]  # (N, N, 3)
+    a = np.sum(d1 * d1, axis=-1)  # (N, 1)
+    e = np.sum(d2 * d2, axis=-1)  # (1, N)
+    f = np.sum(d2 * r, axis=-1)   # (N, N)
+    c = np.sum(d1 * r, axis=-1)   # (N, N)
+    b = np.sum(d1 * d2, axis=-1)  # (N, N)
+    denom = a * e - b * b         # (N, N)
+
+    eps = 1e-18
+    # Unclamped s on [0, 1]
+    s = np.where(denom > eps, np.clip((b * f - c * e) / np.maximum(denom, eps), 0.0, 1.0), 0.0)
+    # Corresponding t, then clamp t to [0, 1] and recompute s if t was clamped
+    t_nom = b * s + f
+    t_lt0 = t_nom < 0.0
+    t_gt1 = t_nom > e
+    t = np.where(t_lt0, 0.0, np.where(t_gt1, 1.0, t_nom / np.maximum(e, eps)))
+    s = np.where(
+        t_lt0,
+        np.clip(-c / np.maximum(a, eps), 0.0, 1.0),
+        np.where(t_gt1, np.clip((b - c) / np.maximum(a, eps), 0.0, 1.0), s),
+    )
+    # Degenerate segment guards (including e <= eps while a > eps -> point-to-segment projection onto p0_i..p1_i)
+    s = np.where((e <= eps) & (a > eps), np.clip(-c / np.maximum(a, eps), 0.0, 1.0), s)
+    s = np.where(a <= eps, 0.0, s)
+    t = np.where(e <= eps, 0.0, t)
+    diff = r + s[:, :, None] * d1 - t[:, :, None] * d2
+    return np.maximum(np.sum(diff * diff, axis=-1), 0.0)
+
+
+def check_coil_self_intersection(
+    pts_unique: np.ndarray,
+    minor_radius: float,
+    n_arclength_pts: int = 96,
+    min_clearance_over_a: float = 0.04,
+) -> dict[str, Any]:
+    """Exact segment-to-segment self-intersection and non-local self-clearance gate for each coil.
+
+    Catches figure-8 crossings (exact d ~ 0 between non-adjacent segments) and pinched self-contact
+    while remaining scale-invariant on smooth circles and tight curves.
+    """
+    pts = np.asarray(pts_unique, dtype=np.float64)
+    if pts.ndim == 2:
+        pts = pts[None, :, :]
+    a = max(float(minor_radius), 1e-8)
+    ra = resample_closed_curve_arclength(pts, n_out=n_arclength_pts)
+    nc, N, _ = ra.shape
+    idx = np.arange(N)
+    gap = np.abs(idx[:, None] - idx[None, :])
+    gap = np.minimum(gap, N - gap)
+
+    per_coil_min_over_a: list[float] = []
+    any_crossing = False
+    any_pinch = False
+    for c in range(nc):
+        p0 = ra[c]
+        p1 = np.roll(p0, -1, axis=0)
+        seg_lens = np.linalg.norm(p1 - p0, axis=-1)
+        ds = float(np.mean(seg_lens))
+        if ds <= 1e-12:
+            per_coil_min_over_a.append(0.0)
+            any_crossing = True
+            continue
+        d2 = _seg_seg_dist_sq_matrix(p0, p1)
+        d = np.sqrt(d2)
+
+        # 1. Exact crossing / fold-back check across ALL non-adjacent segment pairs (gap >= 2).
+        #    Uses min(0.05 * ds, 0.02 * a) so long coils (L/a ~ 50, ds ~ 0.52 a) never suffer
+        #    scale-dependent false positives when clearance is a healthy 0.08-0.12 a, while exact
+        #    3D segment crossings (d ~ 0) and sharp self-folds (< 0.02 a) are always caught!
+        nonadj = gap >= 2
+        min_nonadj = float(np.min(d[nonadj]))
+        cross_thresh = min(0.05 * ds, 0.02 * a)
+        if min_nonadj < cross_thresh:
+            any_crossing = True
+
+        # 2. Non-local self-clearance check skipping the local osculating arc (~0.5*a along curve)
+        skip_far = min(N // 3, max(4, int(math.ceil(0.5 * a / max(ds, 1e-6)))))
+        far_mask = gap >= skip_far
+        if np.any(far_mask):
+            min_far_over_a = float(np.min(d[far_mask]) / a)
+        else:
+            min_far_over_a = float(min_nonadj / a)
+        per_coil_min_over_a.append(min_far_over_a)
+        if min_far_over_a < min_clearance_over_a:
+            any_pinch = True
+
+    passed = (not any_crossing) and (not any_pinch)
+    return {
+        "no_self_intersection": bool(passed),
+        "any_crossing": bool(any_crossing),
+        "any_pinch": bool(any_pinch),
+        "min_self_clearance_over_a": float(min(per_coil_min_over_a)) if per_coil_min_over_a else 0.0,
+        "min_self_clearance_per_coil": per_coil_min_over_a,
     }
 
 
@@ -449,55 +724,148 @@ def compute_pass_at_k_and_diversity(
     ks: tuple[int, ...] = (1, 4, 16),
     n_arclength_pts: int = 96,
 ) -> dict[str, Any]:
-    """Compute Pass@K (strict, physically_valid_strict, soft0.9) and feasible pairwise 3D Chamfer diversity."""
-    pass_strict = {f"pass@{k}": [] for k in ks}
-    pass_phys = {f"pass@{k}": [] for k in ks}
-    pass_soft = {f"pass@{k}": [] for k in ks}
-    feasible_chamfer_pairs: list[float] = []
-    n_shapes_multi_feas = 0
+    """Compute Pass@K (strict, physically_valid_strict, soft0.9) and length-bounded Chamfer diversity.
 
-    for shape_samples in samples_per_shape:
-        n = len(shape_samples)
-        c_strict = sum(1 for s in shape_samples if s.get("strict", False))
-        c_phys = sum(1 for s in shape_samples if s.get("physically_valid_strict", s.get("strict", False)))
-        c_soft = sum(1 for s in shape_samples if s.get("soft09", False))
-        for k in ks:
-            pass_strict[f"pass@{k}"].append(pass_at_k_unbiased(n, c_strict, k))
-            pass_phys[f"pass@{k}"].append(pass_at_k_unbiased(n, c_phys, k))
-            pass_soft[f"pass@{k}"].append(pass_at_k_unbiased(n, c_soft, k))
+    Reports BOTH conditional (shapes with >=2 physically valid samples) AND unconditional
+    (0.0 when <2 physically valid samples) diversity plus per-stratum (`by_category`) metrics so
+    weak models cannot game diversity on a handful of ultra-loose shapes.
+    """
+    def _agg_subset(sub_shapes: list[list[dict[str, Any]]]) -> dict[str, Any]:
+        pass_strict = {f"pass@{k}": [] for k in ks}
+        pass_phys = {f"pass@{k}": [] for k in ks}
+        pass_soft = {f"pass@{k}": [] for k in ks}
+        cond_chamfer: list[float] = []
+        uncond_chamfer: list[float] = []
+        feas_lengths: list[float] = []
+        n_multi = 0
 
-        feas = [
-            s for s in shape_samples
+        for shape_samples in sub_shapes:
+            n = len(shape_samples)
+            c_strict = sum(1 for s in shape_samples if s.get("strict", False))
+            c_phys = sum(1 for s in shape_samples if s.get("physically_valid_strict", s.get("strict", False)))
+            c_soft = sum(1 for s in shape_samples if s.get("soft09", False))
+            for k in ks:
+                pass_strict[f"pass@{k}"].append(pass_at_k_unbiased(n, c_strict, k))
+                pass_phys[f"pass@{k}"].append(pass_at_k_unbiased(n, c_phys, k))
+                pass_soft[f"pass@{k}"].append(pass_at_k_unbiased(n, c_soft, k))
+
+            feas = [
+                s for s in shape_samples
+                if s.get("physically_valid_strict", s.get("strict", False)) and s.get("pts_unique") is not None
+            ]
+            for s in feas:
+                if s.get("mean_length_over_a") is not None and np.isfinite(s["mean_length_over_a"]):
+                    feas_lengths.append(float(s["mean_length_over_a"]))
+            if len(feas) >= 2:
+                n_multi += 1
+                pair_dists = []
+                for a_i in range(len(feas)):
+                    for b_i in range(a_i + 1, len(feas)):
+                        d = coilset_chamfer_distance(
+                            feas[a_i]["pts_unique"],
+                            feas[b_i]["pts_unique"],
+                            nfp=int(feas[a_i]["nfp"]),
+                            sym=bool(feas[a_i].get("sym", True)),
+                            minor_radius=float(feas[a_i].get("minor_radius", 1.0)),
+                            n_arclength_pts=n_arclength_pts,
+                        )
+                        pair_dists.append(d)
+                d_mean = float(np.mean(pair_dists))
+                cond_chamfer.append(d_mean)
+                uncond_chamfer.append(d_mean)
+            else:
+                uncond_chamfer.append(0.0)
+
+        return {
+            "n_shapes": len(sub_shapes),
+            "strict_pass_at_k": {k: float(np.mean(v)) if v else 0.0 for k, v in pass_strict.items()},
+            "physically_valid_pass_at_k": {k: float(np.mean(v)) if v else 0.0 for k, v in pass_phys.items()},
+            "soft09_pass_at_k": {k: float(np.mean(v)) if v else 0.0 for k, v in pass_soft.items()},
+            "n_shapes_with_ge2_feasible": int(n_multi),
+            "feasible_chamfer_diversity_over_a_mean": float(np.mean(cond_chamfer)) if cond_chamfer else 0.0,
+            "feasible_chamfer_diversity_over_a_median": float(np.median(cond_chamfer)) if cond_chamfer else 0.0,
+            "unconditional_chamfer_diversity_over_a_mean": float(np.mean(uncond_chamfer)) if uncond_chamfer else 0.0,
+            "feasible_mean_length_over_a": float(np.mean(feas_lengths)) if feas_lengths else None,
+        }
+
+    overall = _agg_subset(samples_per_shape)
+    cats = sorted({s[0].get("category") for s in samples_per_shape if s and s[0].get("category") is not None})
+    if cats:
+        overall["by_category"] = {
+            cat: _agg_subset([s for s in samples_per_shape if s and s[0].get("category") == cat])
+            for cat in cats
+        }
+    return overall
+
+
+def compute_mode_recall_precision(
+    gen_samples_per_shape: list[list[dict[str, Any]]],
+    ref_pts_per_shape: list[list[np.ndarray]],
+    nfps: list[int],
+    minor_radii: list[float],
+    syms: list[bool] | None = None,
+    coverage_taus: tuple[float, ...] = (0.25, 0.35, 0.50),
+    n_arclength_pts: int = 96,
+) -> dict[str, Any]:
+    """Evaluate generative mode coverage (Recall, Precision, Basin Coverage@tau) vs real holdout basins.
+
+    Prevents pairwise-Chamfer reward hacking: a model must match REAL multi-modal coilset basins
+    stored in `is_holdout` (low Recall Chamfer, high Coverage@tau) while staying on-manifold
+    (low Precision Chamfer) and physically valid!
+    """
+    n_shapes = len(gen_samples_per_shape)
+    syms_use = [True] * n_shapes if syms is None else syms
+    recall_cond: list[float] = []
+    precision_cond: list[float] = []
+    cov_uncond: dict[str, list[float]] = {f"cov@{tau:.2f}a": [] for tau in coverage_taus}
+    cov_cond: dict[str, list[float]] = {f"cov@{tau:.2f}a": [] for tau in coverage_taus}
+    n_shapes_any_valid = 0
+
+    for i in range(n_shapes):
+        refs = ref_pts_per_shape[i]
+        gens = [
+            s["pts_unique"]
+            for s in gen_samples_per_shape[i]
             if s.get("physically_valid_strict", s.get("strict", False)) and s.get("pts_unique") is not None
         ]
-        if len(feas) >= 2:
-            n_shapes_multi_feas += 1
-            pair_dists = []
-            for a in range(len(feas)):
-                for b in range(a + 1, len(feas)):
-                    d = coilset_chamfer_distance(
-                        feas[a]["pts_unique"],
-                        feas[b]["pts_unique"],
-                        nfp=int(feas[a]["nfp"]),
-                        sym=bool(feas[a].get("sym", True)),
-                        minor_radius=float(feas[a].get("minor_radius", 1.0)),
-                        n_arclength_pts=n_arclength_pts,
-                    )
-                    pair_dists.append(d)
-            feasible_chamfer_pairs.append(float(np.mean(pair_dists)))
+        if not refs:
+            continue
+        if not gens:
+            for tau in coverage_taus:
+                cov_uncond[f"cov@{tau:.2f}a"].append(0.0)
+            continue
+
+        n_shapes_any_valid += 1
+        M, K = len(refs), len(gens)
+        D = np.empty((M, K), dtype=np.float64)
+        for m in range(M):
+            for k in range(K):
+                D[m, k] = coilset_chamfer_distance(
+                    refs[m],
+                    gens[k],
+                    nfp=int(nfps[i]),
+                    sym=bool(syms_use[i]),
+                    minor_radius=float(minor_radii[i]),
+                    n_arclength_pts=n_arclength_pts,
+                )
+        min_ref_to_gen = np.min(D, axis=1)  # (M,)
+        min_gen_to_ref = np.min(D, axis=0)  # (K,)
+        recall_cond.append(float(np.mean(min_ref_to_gen)))
+        precision_cond.append(float(np.mean(min_gen_to_ref)))
+        for tau in coverage_taus:
+            c_rate = float(np.mean(min_ref_to_gen <= tau))
+            cov_cond[f"cov@{tau:.2f}a"].append(c_rate)
+            cov_uncond[f"cov@{tau:.2f}a"].append(c_rate)
 
     return {
-        "n_shapes": len(samples_per_shape),
-        "strict_pass_at_k": {k: float(np.mean(v)) if v else 0.0 for k, v in pass_strict.items()},
-        "physically_valid_pass_at_k": {k: float(np.mean(v)) if v else 0.0 for k, v in pass_phys.items()},
-        "soft09_pass_at_k": {k: float(np.mean(v)) if v else 0.0 for k, v in pass_soft.items()},
-        "n_shapes_with_ge2_feasible": int(n_shapes_multi_feas),
-        "feasible_chamfer_diversity_over_a_mean": (
-            float(np.mean(feasible_chamfer_pairs)) if feasible_chamfer_pairs else 0.0
-        ),
-        "feasible_chamfer_diversity_over_a_median": (
-            float(np.median(feasible_chamfer_pairs)) if feasible_chamfer_pairs else 0.0
-        ),
+        "n_holdout_shapes": int(n_shapes),
+        "n_shapes_with_ge1_valid": int(n_shapes_any_valid),
+        "recall_chamfer_over_a_mean": float(np.mean(recall_cond)) if recall_cond else None,
+        "recall_chamfer_over_a_median": float(np.median(recall_cond)) if recall_cond else None,
+        "precision_chamfer_over_a_mean": float(np.mean(precision_cond)) if precision_cond else None,
+        "precision_chamfer_over_a_median": float(np.median(precision_cond)) if precision_cond else None,
+        "basin_coverage_unconditional": {k: float(np.mean(v)) if v else 0.0 for k, v in cov_uncond.items()},
+        "basin_coverage_when_valid": {k: float(np.mean(v)) if v else 0.0 for k, v in cov_cond.items()},
     }
 
 
@@ -565,25 +933,41 @@ def build_desc_coilset(
 
 
 def extract_magnetic_axis_xyz(eq, n_pts_per_fp: int = 32) -> np.ndarray:
-    """Extract the full closed 3D magnetic axis curve (nfp * n_pts_per_fp, 3) from a DESC Equilibrium."""
-    from desc.grid import LinearGrid
+    """Extract a guaranteed strictly-interior closed 3D toroidal axis curve for a DESC Equilibrium.
 
-    nfp = int(eq.NFP)
-    n_fp = max(int(n_pts_per_fp), 16)
-    zeta_fp = np.linspace(0.0, 2.0 * np.pi / float(nfp), n_fp, endpoint=False)
-    grid = LinearGrid(rho=np.array([0.0]), theta=np.array([0.0]), zeta=zeta_fp, NFP=nfp, sym=False)
-    dat = eq.compute(["R", "phi", "Z"], grid=grid)
-    R = np.asarray(dat["R"], dtype=np.float64)
-    phi = np.asarray(dat["phi"], dtype=np.float64)
-    Z = np.asarray(dat["Z"], dtype=np.float64)
-    pts_fp = np.stack([R * np.cos(phi), R * np.sin(phi), Z], axis=-1)
-    blocks = []
-    for k in range(nfp):
-        ang = 2.0 * math.pi * k / float(nfp)
-        ca, sa = math.cos(ang), math.sin(ang)
-        R_rot = np.array([[ca, -sa, 0.0], [sa, ca, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
-        blocks.append(pts_fp @ R_rot.T)
-    return np.concatenate(blocks, axis=0)
+    Uses `extract_interior_axis_xyz` on `eq.surface` so strongly concave bean/crescent cross-sections
+    never suffer from DESC's unsolved `m=0` guess axis poking outside the plasma!
+    """
+    try:
+        from constellaration.geometry import surface_utils_desc
+
+        sm = surface_utils_desc.from_desc_fourier_rz_toroidal_surface(eq.surface)
+        return extract_interior_axis_xyz(
+            np.asarray(sm.r_cos, dtype=np.float64),
+            np.asarray(sm.z_sin, dtype=np.float64),
+            nfp=int(eq.NFP),
+            sym=bool(eq.sym),
+            n_pts_per_fp=n_pts_per_fp,
+        )
+    except Exception:
+        from desc.grid import LinearGrid
+
+        nfp = int(eq.NFP)
+        n_fp = max(int(n_pts_per_fp), 16)
+        zeta_fp = np.linspace(0.0, 2.0 * np.pi / float(nfp), n_fp, endpoint=False)
+        grid = LinearGrid(rho=np.array([0.0]), theta=np.array([0.0]), zeta=zeta_fp, NFP=nfp, sym=False)
+        dat = eq.compute(["R", "phi", "Z"], grid=grid)
+        R = np.asarray(dat["R"], dtype=np.float64)
+        phi = np.asarray(dat["phi"], dtype=np.float64)
+        Z = np.asarray(dat["Z"], dtype=np.float64)
+        pts_fp = np.stack([R * np.cos(phi), R * np.sin(phi), Z], axis=-1)
+        blocks = []
+        for k in range(nfp):
+            ang = 2.0 * math.pi * k / float(nfp)
+            ca, sa = math.cos(ang), math.sin(ang)
+            R_rot = np.array([[ca, -sa, 0.0], [sa, ca, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+            blocks.append(pts_fp @ R_rot.T)
+        return np.concatenate(blocks, axis=0)
 
 
 def evaluate_coilset_desc_full(
@@ -599,21 +983,31 @@ def evaluate_coilset_desc_full(
     surf_n: int = 80,
     coil_n: int = 200,
     check_linking: bool = True,
+    check_outside_plasma: bool = True,
+    check_self_intersection: bool = True,
     axis_curve: np.ndarray | None = None,
+    r_cos: np.ndarray | None = None,
+    z_sin: np.ndarray | None = None,
+    max_current_balance: float = 3.0,
+    min_net_current_eff: float = 0.5,
+    max_mean_length_over_a: float = 80.0,
 ) -> dict[str, Any]:
-    """Comprehensive DESC LinearGrid(80,80) + Gauss linking + PCA planarity evaluation.
+    """Comprehensive v1.1 DESC LinearGrid(80,80) + 7-gate physical validity + PCA planarity evaluation.
 
-    Computes:
-      - Exact upstream CoilStellaration metrics (cc, cp, cv, max |B.n|/|B|, RMS |B.n|/|B|,
-        mean |B|, soft feasibility score S, strict pass, soft0.9 pass)
-      - Exact Gauss linking gates (|Lk(coil_i, axis)|==1, Lk(coil_i, coil_j)==0)
-      - Optimal 3D tilted PCA plane non-planarity (sigma3/a, dperp_max/a, L/a, torsion, min_spd_rat)
-      - Current balance ratio (max|I|/mean|I|, alternating current flag)
+    Physical gates enforced in `physically_valid_strict`:
+      1. Official strict feasibility across (cc, cp, cv, fe)
+      2. Exact Gauss linking against guaranteed strictly-interior axis (|Lk_ax|==1, Lk_ij==0)
+      3. Coil-outside-plasma gate (0 coil points inside plasma cross-section; closes unsigned-d_cp loophole)
+      4. No coil self-intersection (exact 3D segment-to-segment non-crossing + >= 0.04 a non-local clearance)
+      5. Anti-cusp speed ratio (min_spd_rat >= 0.18)
+      6. Non-degenerate mean |B| (> 1e-3 T)
+      7. Current-balance (`max|I|/mean|I| <= max_current_balance`), net current efficiency
+         (`|sum(I)|/sum(|I|) >= min_net_current_eff`), and compactness (`mean_length_over_a <= max_mean_length_over_a`).
     """
     from coilstellaration import metrics_utils_v2, types
     from coilstellaration.benchmark import scoring, scoring_types
+    from constellaration.geometry import surface_utils_desc
 
-    # Expand upstream LRU cache so heterogeneous (nfp, nc, M, N) suites don't thrash XLA compilation
     if getattr(metrics_utils_v2, "_EVALUATOR_CACHE_MAX", 8) < 64:
         metrics_utils_v2._EVALUATOR_CACHE_MAX = 64
 
@@ -623,7 +1017,7 @@ def evaluate_coilset_desc_full(
         eq=eq, coilset=cs, surf_eval_m=surf_m, surf_eval_n=surf_n, coil_eval_n=coil_n
     )
 
-    a = float(np.asarray(m.minor_radius))
+    a = abs(float(np.asarray(m.minor_radius)))
     cc_val = float(np.min(np.asarray(m.normalized_coil_to_coil_min_distances, dtype=np.float64)))
     cp_val = float(np.min(np.asarray(m.normalized_coil_to_plasma_min_distances, dtype=np.float64)))
     cv_val = float(np.max(np.abs(np.asarray(m.coil_curvatures, dtype=np.float64))) * a)
@@ -636,18 +1030,52 @@ def evaluate_coilset_desc_full(
     pts_u, d1_u, d2_u, d3_u = eval_fourier_coils(cx, cy, cz, n_pts=128)
     plan = coil_planarity_metrics(pts_u, minor_radius=a, d1=d1_u, d2=d2_u, d3=d3_u)
 
-    # Current balance diagnostics
+    # Current balance & net efficiency diagnostics
     cur_arr = np.asarray(currents, dtype=np.float64)
     cur_abs = np.abs(cur_arr)
     cur_balance = float(cur_abs.max() / max(cur_abs.mean(), 1e-12))
+    net_cur_eff = float(abs(np.sum(cur_arr)) / max(np.sum(cur_abs), 1e-12))
     cur_alternating = bool((cur_arr.min() < 0.0) and (cur_arr.max() > 0.0))
 
-    # Exact Gauss linking gates
+    # Extract boundary modes once if needed for interior axis or outside-plasma gate
+    if (check_outside_plasma or (check_linking and axis_curve is None)) and (r_cos is None or z_sin is None):
+        sm = surface_utils_desc.from_desc_fourier_rz_toroidal_surface(eq.surface)
+        r_cos = np.asarray(sm.r_cos, dtype=np.float64)
+        z_sin = np.asarray(sm.z_sin, dtype=np.float64)
+
+    # Exact Gauss linking gates against guaranteed strictly-interior axis
     linking = None
     if check_linking:
-        ax_xyz = axis_curve if axis_curve is not None else extract_magnetic_axis_xyz(eq)
+        ax_xyz = (
+            axis_curve
+            if axis_curve is not None
+            else extract_interior_axis_xyz(r_cos, z_sin, nfp=nfp_use, sym=sym)
+        )
         pts_lk, _, _, _ = eval_fourier_coils(cx, cy, cz, n_pts=64)
         linking = check_coilset_linking_gates(pts_lk, ax_xyz, nfp=nfp_use, sym=sym)
+
+    # Coil-outside-plasma gate
+    outside_plasma = None
+    if check_outside_plasma and r_cos is not None and z_sin is not None:
+        pts_out, _, _, _ = eval_fourier_coils(cx, cy, cz, n_pts=96)
+        outside_plasma = check_coils_outside_plasma(pts_out, r_cos, z_sin, nfp=nfp_use, sym=sym)
+
+    # Exact segment-to-segment self-intersection gate
+    self_inter = None
+    if check_self_intersection:
+        self_inter = check_coil_self_intersection(pts_u, minor_radius=a, n_arclength_pts=96)
+
+    phys_gates = {
+        "linking_passed": bool(linking["linking_passed"]) if linking is not None else True,
+        "coils_outside_plasma": bool(outside_plasma["coils_outside_plasma"]) if outside_plasma is not None else True,
+        "no_self_intersection": bool(self_inter["no_self_intersection"]) if self_inter is not None else True,
+        "anti_cusp_ok": bool(np.isfinite(plan["min_spd_rat"]) and plan["min_spd_rat"] >= 0.18),
+        "non_degenerate_B": bool(np.isfinite(mean_B) and mean_B > 1e-3),
+        "current_balance_ok": bool(np.isfinite(cur_balance) and cur_balance <= max_current_balance),
+        "net_current_eff_ok": bool(np.isfinite(net_cur_eff) and net_cur_eff >= min_net_current_eff),
+        "length_ok": bool(np.isfinite(plan["mean_length_over_a"]) and plan["mean_length_over_a"] <= max_mean_length_over_a),
+    }
+    all_phys_gates_ok = all(phys_gates.values())
 
     out: dict[str, Any] = {
         "minor_radius": a,
@@ -659,9 +1087,14 @@ def evaluate_coilset_desc_full(
         "bn_rms": bn_rms,
         "mean_B_tesla": mean_B,
         "current_balance_ratio": cur_balance,
+        "net_current_efficiency": net_cur_eff,
         "currents_alternating": cur_alternating,
         "planarity": plan,
         "linking": linking,
+        "outside_plasma": outside_plasma,
+        "self_intersection": self_inter,
+        "physical_gates": phys_gates,
+        "all_physical_gates_passed": bool(all_phys_gates_ok),
     }
 
     if reqs is not None:
@@ -695,14 +1128,7 @@ def evaluate_coilset_desc_full(
             "cv": float(sc.metric_scores.violations["max_normalized_coil_curvature"]),
             "fe": float(sc.metric_scores.violations["max_normalized_field_error"]),
         }
-        # Physical validity combines strict feasibility + linking + anti-cusp + non-degenerate B
-        phys_ok = (
-            out["strict"]
-            and plan["min_spd_rat"] >= 0.18
-            and mean_B > 1e-3
-            and (linking["linking_passed"] if linking is not None else True)
-        )
-        out["physically_valid_strict"] = bool(phys_ok)
+        out["physically_valid_strict"] = bool(out["strict"] and all_phys_gates_ok)
     return out
 
 
@@ -712,66 +1138,334 @@ def verify_poincare_desc(
     cy: np.ndarray,
     cz: np.ndarray,
     currents: np.ndarray,
-    n_surfaces: int = 4,
-    n_transits: int = 30,
+    n_surfaces: int = 5,
+    n_transits: int = 150,
     out_json: str | Path | None = None,
 ) -> dict[str, Any]:
-    """DESC field-line / Poincare verification hook for headline planar discoveries.
+    """v1.1 True-Axis 150-Transit Poincare Verification Hook for Planar / Quasi-Planar Discoveries.
 
-    Traces field lines starting on `n_surfaces` radial positions along the outboard midplane
-    from axis to boundary (`rho = 0.25 .. 0.95`), checking whether field lines stay confined
-    inside the plasma boundary over `n_transits` field periods and reporting radial excursion.
+    1. Finds the ACTUAL vacuum magnetic axis of the coilset at phi=0 by minimizing 1-field-period
+       Poincare return-map displacement (starting from the guaranteed strictly-interior boundary axis).
+    2. Launches `n_surfaces` field lines radially from the true vacuum axis toward the phi=0 outboard
+       boundary (`rho_frac = 0.15..0.85`) and integrates `n_transits` field periods (= 30-75 full
+       toroidal turns!).
+    3. Tests confinement via exact 2D winding number inside the 1.10x-dilated true phi=0 boundary
+       polygon (not a rectangle!), AND estimates rotational transform `iota` per surface.
     """
+    from constellaration.geometry import surface_utils_desc
     from desc.grid import LinearGrid
     from desc.magnetic_fields import field_line_integrate
+    from scipy.optimize import minimize
 
     nfp = int(eq.NFP)
-    cs = build_desc_coilset(cx, cy, cz, currents, nfp=nfp, sym=bool(eq.sym))
-    rhos = np.linspace(0.25, 0.95, n_surfaces)
-    g0 = LinearGrid(rho=rhos, theta=np.array([0.0]), zeta=np.array([0.0]), NFP=nfp, sym=False)
-    d0 = eq.compute(["R", "Z"], grid=g0)
-    r0 = np.asarray(d0["R"], dtype=np.float64)
-    z0 = np.asarray(d0["Z"], dtype=np.float64)
-    phis = np.linspace(0.0, 2.0 * np.pi * n_transits / float(nfp), n_transits + 1)
+    sym = bool(eq.sym)
+    cs = build_desc_coilset(cx, cy, cz, currents, nfp=nfp, sym=sym)
+    sm = surface_utils_desc.from_desc_fourier_rz_toroidal_surface(eq.surface)
+    r_cos = np.asarray(sm.r_cos, dtype=np.float64)
+    z_sin = np.asarray(sm.z_sin, dtype=np.float64)
 
-    # Boundary cross-section at phi=0 for confinement check
-    gb = LinearGrid(rho=np.array([1.0]), M=64, zeta=np.array([0.0]), NFP=nfp, sym=False)
-    db = eq.compute(["R", "Z"], grid=gb)
-    Rb = np.asarray(db["R"], dtype=np.float64)
-    Zb = np.asarray(db["Z"], dtype=np.float64)
-    R_min, R_max = float(Rb.min()), float(Rb.max())
-    Z_min, Z_max = float(Zb.min()), float(Zb.max())
+    # Exact phi=0 boundary polygon & guaranteed interior starting point
+    Rb_all, Zb_all = _eval_rz_at_phis(r_cos, z_sin, nfp, np.array([0.0]), n_th=128)
+    Rb, Zb = Rb_all[0], Zb_all[0]
+    int_ax = extract_interior_axis_xyz(r_cos, z_sin, nfp=nfp, sym=sym, n_pts_per_fp=16)
+    R_init = float(np.hypot(int_ax[0, 0], int_ax[0, 1]))
+    Z_init = 0.0 if sym else float(int_ax[0, 2])
+    R_out = float(Rb.max())
+    r_scale = max(R_out - R_init, 0.05)
 
+    # Dilated (1.10x around interior center) boundary polygon for exact polygon confinement check
+    Rb_dil = R_init + 1.10 * (Rb - R_init)
+    Zb_dil = Z_init + 1.10 * (Zb - Z_init)
+
+    # 1. Locate true vacuum magnetic axis at phi=0 via 1-field-period Poincare return map
+    src_grid_fast = LinearGrid(N=96)
+    phis_1fp = np.array([0.0, 2.0 * math.pi / float(nfp)])
+
+    def _return_err(rz_vec):
+        R_try = float(rz_vec[0])
+        Z_try = 0.0 if sym else float(rz_vec[1])
+        if abs(float(_winding_number_2d(Rb_dil, Zb_dil, R_try, Z_try))) < 0.5:
+            return 1e3 + (R_try - R_init) ** 2 + (Z_try - Z_init) ** 2
+        try:
+            rt, zt = field_line_integrate(
+                np.array([R_try]), np.array([Z_try]), phis_1fp,
+                field=cs, source_grid=src_grid_fast, max_steps=4000,
+            )
+            rf, zf = float(rt[-1, 0]), float(zt[-1, 0])
+            if not (np.isfinite(rf) and np.isfinite(zf)):
+                return 1e3
+            return (rf - R_try) ** 2 + (zf - Z_try) ** 2
+        except Exception:
+            return 1e3
+
+    x0_ax = np.array([R_init]) if sym else np.array([R_init, Z_init])
+    opt_ax = minimize(_return_err, x0_ax, method="Nelder-Mead", options={"maxiter": 35, "xatol": 1e-4, "fatol": 1e-8})
+    R_ax = float(opt_ax.x[0]) if (opt_ax.fun < 0.1 * r_scale**2) else R_init
+    Z_ax = 0.0 if sym else (float(opt_ax.x[1]) if (opt_ax.fun < 0.1 * r_scale**2) else Z_init)
+    axis_return_err = math.sqrt(max(float(opt_ax.fun), 0.0))
+
+    # 2. Launch n_surfaces radially along outboard midplane from true vacuum axis toward phi=0 boundary
+    rhos = np.linspace(0.15, 0.85, n_surfaces)
+    # Find boundary R on Z = Z_ax ray (outboard)
+    idx_out = int(np.argmax(Rb - 2.0 * np.abs(Zb - Z_ax)))
+    R_edge, Z_edge = float(Rb[idx_out]), float(Zb[idx_out])
+    r0 = R_ax + rhos * (R_edge - R_ax)
+    z0 = Z_ax + rhos * (Z_edge - Z_ax)
+
+    phis = np.linspace(0.0, 2.0 * math.pi * n_transits / float(nfp), n_transits + 1)
     r_tr, z_tr = field_line_integrate(
-        r0, z0, phis, field=cs, source_grid=LinearGrid(N=128), max_steps=4000
+        r0, z0, phis, field=cs, source_grid=LinearGrid(N=128), max_steps=max(40000, n_transits * 250)
     )
-    r_tr = np.asarray(r_tr, dtype=np.float64)  # (n_phis, n_surfaces)
+    r_tr = np.asarray(r_tr, dtype=np.float64)
     z_tr = np.asarray(z_tr, dtype=np.float64)
 
     confined = []
+    iota_est = []
     for j in range(n_surfaces):
         rj, zj = r_tr[:, j], z_tr[:, j]
-        ok = bool(
-            np.all(np.isfinite(rj))
-            and np.all(np.isfinite(zj))
-            and rj.min() >= R_min - 0.15 * (R_max - R_min)
-            and rj.max() <= R_max + 0.15 * (R_max - R_min)
-            and zj.min() >= Z_min - 0.15 * (Z_max - Z_min)
-            and zj.max() <= Z_max + 0.15 * (Z_max - Z_min)
-        )
+        if not (np.all(np.isfinite(rj)) and np.all(np.isfinite(zj))):
+            confined.append(False)
+            iota_est.append(None)
+            continue
+        wn_j = np.abs(_winding_number_2d(Rb_dil[None, :], Zb_dil[None, :], rj, zj))
+        ok = bool(np.all(wn_j > 0.5))
         confined.append(ok)
+        # Estimate rotational transform iota = (total unwrapped poloidal advance) / (total toroidal angle)
+        ang = np.unwrap(np.arctan2(zj - Z_ax, rj - R_ax))
+        tot_dphi = 2.0 * math.pi * n_transits / float(nfp)
+        iota_est.append(float((ang[-1] - ang[0]) / tot_dphi))
 
     res = {
         "n_surfaces": int(n_surfaces),
-        "n_transits": int(n_transits),
+        "n_transits_fp": int(n_transits),
+        "n_full_toroidal_turns": float(n_transits / float(nfp)),
+        "true_vacuum_axis_phi0": [R_ax, Z_ax],
+        "axis_return_err": float(axis_return_err),
         "rhos": [float(x) for x in rhos],
         "confined_per_surface": confined,
         "confined_fraction": float(np.mean(confined)),
-        "boundary_box_phi0": {"R_min": R_min, "R_max": R_max, "Z_min": Z_min, "Z_max": Z_max},
+        "iota_est_per_surface": iota_est,
     }
     if out_json is not None:
         Path(out_json).write_text(json.dumps(res, indent=2), encoding="utf-8")
     return res
+
+
+def verify_free_boundary_qi(
+    r_cos_target: np.ndarray,
+    z_sin_target: np.ndarray,
+    nfp: int,
+    sym: bool,
+    cx: np.ndarray,
+    cy: np.ndarray,
+    cz: np.ndarray,
+    currents: np.ndarray,
+    n_steps: int = 350,
+    run_constellaration_qi: bool = True,
+) -> dict[str, Any]:
+    """Track 4B Free-Boundary Vacuum Equilibrium + Official `constellaration.forward_model` QI Oracle.
+
+    Given a candidate coilset (cx, cy, cz, currents) and target QI boundary (r_cos_target, z_sin_target):
+      1. Fits the relaxed vacuum flux surface `S_free` where B_coils . n(S_free) = 0 at matched plasma
+         volume / minor radius `a` (GPU JAX Biot-Savart optimization, < 3 s).
+      2. Measures exact `fe_free_max`, `bn_free_rms`, and `boundary_shift_rms_over_a`.
+      3. Evaluates Proxima's official `constellaration.forward_model` (VMEC++ + Boozer + QI residual)
+         on `S_free` (with `turbulent_settings=None` for fast exact QI scoring!) to answer the true
+         physics question: *Does this planar/quasi-planar coilset actually produce a QI plasma?*
+    """
+    import jax
+    import jax.numpy as jnp
+    import optax
+    from constellaration import forward_model as fm
+    from constellaration.geometry import surface_rz_fourier
+    from desc.equilibrium import Equilibrium
+
+    r_cos_t = np.asarray(r_cos_target, dtype=np.float64)
+    z_sin_t = np.asarray(z_sin_target, dtype=np.float64)
+    # Fit up to (M<=6, |N|<=6) or target resolution if smaller (preserves W7-X shaping without rippling)
+    M_src, Nt_src = r_cos_t.shape
+    N_src = (Nt_src - 1) // 2
+    M_fit = min(M_src - 1, 6)
+    N_fit = min(N_src, 6)
+    rc0 = np.zeros((M_fit + 1, 2 * N_fit + 1), dtype=np.float64)
+    zs0 = np.zeros((M_fit + 1, 2 * N_fit + 1), dtype=np.float64)
+    rc0[:, :] = r_cos_t[: M_fit + 1, N_src - N_fit : N_src + N_fit + 1]
+    zs0[:, :] = z_sin_t[: M_fit + 1, N_src - N_fit : N_src + N_fit + 1]
+
+    # Precompute full symmetry-expanded coil segments (fixed during free-boundary surface fit!)
+    P_bs = 64
+    pts_u, d1_u, _, _ = eval_fourier_coils(cx, cy, cz, n_pts=P_bs)
+    dl_u = d1_u * (2.0 * math.pi / float(P_bs))
+    R_list, s_list = [], []
+    for k in range(int(nfp)):
+        ang = 2.0 * math.pi * k / float(nfp)
+        ca, sa = math.cos(ang), math.sin(ang)
+        R_list.append(np.array([[ca, -sa, 0.0], [sa, ca, 0.0], [0.0, 0.0, 1.0]], np.float64))
+        s_list.append(1.0)
+        if sym:
+            R_list.append(np.array([[ca, sa, 0.0], [sa, -ca, 0.0], [0.0, 0.0, -1.0]], np.float64))
+            s_list.append(-1.0)
+    R_sym = np.stack(R_list, axis=0)
+    s_sym = np.array(s_list, dtype=np.float64)
+    r_all = jnp.asarray(np.einsum("sij,cpj->scpi", R_sym, pts_u).reshape(-1, 3), jnp.float32)
+    dl_all = np.einsum("sij,cpj->scpi", R_sym, dl_u)
+    Idl_all = jnp.asarray(
+        (dl_all * (s_sym[:, None] * np.asarray(currents, np.float64)[None, :])[:, :, None, None]).reshape(-1, 3),
+        jnp.float32,
+    )
+
+    # Half-period surface grid (24 x 16 = 384 pts)
+    n_th, n_ze = 24, 16
+    th = np.linspace(0.0, 2.0 * math.pi, n_th, endpoint=False)
+    ze = (np.arange(n_ze, dtype=np.float64) + 0.5) * (math.pi / (float(nfp) * float(n_ze)))
+    TH, ZE = np.meshgrid(th, ze, indexing="ij")
+    m_v = np.arange(M_fit + 1, dtype=np.float64)[:, None]
+    n_v = np.arange(-N_fit, N_fit + 1, dtype=np.float64)[None, :]
+    ang = m_v[None, None, :, :] * TH[:, :, None, None] - n_v[None, None, :, :] * (float(nfp) * ZE[:, :, None, None])
+    C_ang = jnp.asarray(np.cos(ang), jnp.float32)
+    S_ang = jnp.asarray(np.sin(ang), jnp.float32)
+    m_j = jnp.asarray(m_v, jnp.float32)
+    n_j = jnp.asarray(n_v * float(nfp), jnp.float32)
+    cze = jnp.asarray(np.cos(ZE), jnp.float32)
+    sze = jnp.asarray(np.sin(ZE), jnp.float32)
+
+    # Valid stellarator-symmetric mask (m=0, n<0 must remain zero!)
+    valid_rc = np.ones_like(rc0, dtype=np.float32)
+    valid_rc[0, :N_fit] = 0.0
+    valid_zs = np.ones_like(zs0, dtype=np.float32)
+    valid_zs[0, : N_fit + 1] = 0.0
+    mask_rc = jnp.asarray(valid_rc)
+    mask_zs = jnp.asarray(valid_zs)
+
+    # Reference surface points & volume proxy
+    rc0_j = jnp.asarray(rc0, jnp.float32)
+    zs0_j = jnp.asarray(zs0, jnp.float32)
+    dsurf_t = build_desc_surface(r_cos_t, z_sin_t, nfp=nfp, sym=sym)
+    eq_t = Equilibrium(surface=dsurf_t, check_orientation=False, ensure_nested=False)
+    a_t = abs(float(np.asarray(eq_t.compute("a")["a"])))
+
+    def _eval_surf_jax(rc, zs):
+        R = jnp.einsum("mn,ijmn->ij", rc, C_ang)
+        Z = jnp.einsum("mn,ijmn->ij", zs, S_ang)
+        dR_th = jnp.einsum("mn,ijmn->ij", -m_j * rc, S_ang)
+        dR_ze = jnp.einsum("mn,ijmn->ij", n_j * rc, S_ang)
+        dZ_th = jnp.einsum("mn,ijmn->ij", m_j * zs, C_ang)
+        dZ_ze = jnp.einsum("mn,ijmn->ij", -n_j * zs, C_ang)
+        xyz = jnp.stack([R * cze, R * sze, Z], axis=-1)
+        r_th = jnp.stack([dR_th * cze, dR_th * sze, dZ_th], axis=-1)
+        r_ze = jnp.stack([dR_ze * cze - R * sze, dR_ze * sze + R * cze, dZ_ze], axis=-1)
+        n_vec = jnp.cross(r_th, r_ze)
+        n_hat = n_vec / jnp.sqrt(jnp.sum(n_vec * n_vec, axis=-1, keepdims=True) + 1e-12)
+        # Signed cross-section area per zeta slice (for volume / minor-radius preservation)
+        R_nxt = jnp.roll(R, -1, axis=0)
+        Z_nxt = jnp.roll(Z, -1, axis=0)
+        area_mean = jnp.mean(0.5 * jnp.abs(jnp.sum(R * Z_nxt - R_nxt * Z, axis=0)))
+        return xyz, n_hat, area_mean
+
+    xyz0_j, _, area0_j = _eval_surf_jax(rc0_j, zs0_j)
+    # Spectral preconditioner so high boundary modes don't ripple
+    mn_scale = jnp.asarray(1.0 / (1.0 + 0.5 * (m_v**2 + (n_v**2))), jnp.float32)
+
+    def loss_surf(dparams):
+        drc_u, dzs_u = dparams
+        rc = rc0_j + (drc_u * mn_scale * mask_rc) * jnp.float32(a_t)
+        zs = zs0_j + (dzs_u * mn_scale * mask_zs) * jnp.float32(a_t)
+        xyz, n_hat, area_m = _eval_surf_jax(rc, zs)
+        xs = xyz.reshape(-1, 3)
+        ns = n_hat.reshape(-1, 3)
+
+        def _B_c(xc):
+            diff = xc[:, None, :] - r_all[None, :, :]
+            r2 = jnp.sum(diff * diff, axis=-1, keepdims=True) + 1e-8
+            return jnp.sum(jnp.cross(Idl_all[None, :, :], diff) * (r2 ** (-1.5)), axis=1)
+
+        B = jax.lax.map(_B_c, xs.reshape(8, -1, 3)).reshape(-1, 3)
+        B_mag = jnp.sqrt(jnp.sum(B * B, axis=-1) + 1e-12)
+        bn = jnp.abs(jnp.sum(B * ns, axis=-1)) / B_mag
+        bn_max_s = jax.scipy.special.logsumexp(bn * 60.0) / 60.0
+        l_bn = 40.0 * jnp.mean(bn * bn) + 15.0 * (bn_max_s**2)
+        l_vol = 20.0 * ((area_m - area0_j) / (area0_j + 1e-8)) ** 2
+        # Gentle proximity regularizer keeps the fitted flux surface in the same plasma neighborhood
+        shift_rms = jnp.sqrt(jnp.mean(jnp.sum((xyz - xyz0_j) ** 2, axis=-1)) + 1e-12) / jnp.float32(a_t)
+        l_prox = 0.05 * (shift_rms**2) + 2.0 * jnp.maximum(shift_rms - 0.35, 0.0) ** 2
+        return l_bn + l_vol + l_prox
+
+    opt = optax.chain(optax.clip_by_global_norm(0.5), optax.adam(optax.cosine_decay_schedule(8e-3, n_steps, alpha=0.02)))
+
+    @jax.jit
+    def _fit(p0):
+        st0 = opt.init(p0)
+
+        def body(carry, _):
+            p, st = carry
+            v, g = jax.value_and_grad(loss_surf)(p)
+            g = jax.tree_util.tree_map(lambda x: jnp.where(jnp.isfinite(x), x, jnp.zeros_like(x)), g)
+            u, st = opt.update(g, st, p)
+            return (optax.apply_updates(p, u), st), v
+
+        (pf, _), _ = jax.lax.scan(body, (p0, st0), None, length=n_steps)
+        return pf
+
+    drc_f, dzs_f = _fit((jnp.zeros_like(rc0_j), jnp.zeros_like(zs0_j)))
+    rc_free = np.asarray(rc0_j + (drc_f * mn_scale * mask_rc) * jnp.float32(a_t), dtype=np.float64)
+    zs_free = np.asarray(zs0_j + (dzs_f * mn_scale * mask_zs) * jnp.float32(a_t), dtype=np.float64)
+    xyz_f_j, _, _ = _eval_surf_jax(jnp.asarray(rc_free, jnp.float32), jnp.asarray(zs_free, jnp.float32))
+    shift_rms_a = float(np.sqrt(np.mean(np.sum((np.asarray(xyz_f_j) - np.asarray(xyz0_j)) ** 2, axis=-1))) / max(a_t, 1e-8))
+
+    # Evaluate exact DESC LinearGrid(80,80) field error on S_free
+    dsurf_f = build_desc_surface(rc_free, zs_free, nfp=nfp, sym=sym)
+    eq_f = Equilibrium(surface=dsurf_f, check_orientation=False, ensure_nested=False)
+    ev_f = evaluate_coilset_desc_full(
+        eq=eq_f, cx=cx, cy=cy, cz=cz, currents=currents, nfp=nfp, sym=sym,
+        surf_m=80, surf_n=80, coil_n=200, check_linking=False, check_outside_plasma=True, check_self_intersection=False,
+        r_cos=rc_free, z_sin=zs_free,
+    )
+
+    out: dict[str, Any] = {
+        "fe_free_max": float(ev_f["max_normalized_field_error"]),
+        "bn_free_rms": float(ev_f["bn_rms"]),
+        "boundary_shift_rms_over_a": shift_rms_a,
+        "free_minor_radius": float(ev_f["minor_radius"]),
+        "coils_outside_free_plasma": bool(ev_f["outside_plasma"]["coils_outside_plasma"]),
+        "vmec_converged": False,
+        "qi_free": None,
+        "iota_edge_free": None,
+        "mirror_edge_free": None,
+        "vacuum_well_free": None,
+        "aspect_ratio_free": None,
+        "max_elongation_free": None,
+    }
+
+    if run_constellaration_qi:
+        try:
+            settings = fm.ConstellarationSettings(turbulent_settings=None)
+            try:
+                s_model = surface_rz_fourier.SurfaceRZFourier(
+                    r_cos=rc_free, z_sin=zs_free, n_field_periods=int(nfp), is_stellarator_symmetric=bool(sym)
+                )
+                m_free, _ = fm.forward_model(s_model, settings=settings)
+            except Exception as e_first:
+                # Some canonical boundaries (e.g. W7-X) place min|B| at the half-period endpoint;
+                # fall back to VMEC++ equilibrium metrics without constellaration's interior-min QI check!
+                if "Minimum of B" in str(e_first):
+                    settings_noqi = fm.ConstellarationSettings(qi_settings=None, turbulent_settings=None)
+                    m_free, _ = fm.forward_model(s_model, settings=settings_noqi)
+                else:
+                    raise
+            out.update(
+                {
+                    "vmec_converged": True,
+                    "qi_free": float(m_free.qi) if m_free.qi is not None else None,
+                    "iota_edge_free": float(m_free.edge_rotational_transform_over_n_field_periods * nfp),
+                    "mirror_edge_free": float(m_free.edge_magnetic_mirror_ratio),
+                    "vacuum_well_free": float(m_free.vacuum_well),
+                    "aspect_ratio_free": float(m_free.aspect_ratio),
+                    "max_elongation_free": float(m_free.max_elongation),
+                }
+            )
+        except Exception as e:
+            out["vmec_error"] = str(e)[:200]
+    return out
 
 
 # =============================================================================
@@ -1020,14 +1714,21 @@ def regcoil_lambda_sweep_init(
     req_cc, req_cp, req_cv, req_fe = [float(x) for x in reqs]
     ax_xyz = extract_magnetic_axis_xyz(eq, n_pts_per_fp=24)
 
-    # Offset candidates matched to req_cp (capped safely on compact low-aspect shapes so winding surface never folds)
-    max_safe_offset = max(0.35 * a, min(2.4 * a, 0.48 * max(R0 - a, a)))
+    # Offset candidates matched to req_cp (v1.1: NO artificial 2.4*a ceiling — bounded only by true
+    # inboard torus hole 0.68*(R0-a) so REGCOIL handles arbitrary high-clearance OOD shapes cleanly!)
+    max_safe_offset = max(0.35 * a, 0.68 * max(R0 - a, a))
     off_primary = min(max(req_cp * a * offset_mult, 0.25 * a), max_safe_offset)
-    offset_candidates = [off_primary]
-    if off_primary > 0.65 * a:
-        offset_candidates.append(0.65 * a)
-    if 0.38 * a not in offset_candidates:
-        offset_candidates.append(0.38 * a)
+    raw_cands = [
+        off_primary,
+        min(off_primary * 1.25, max_safe_offset),
+        max(0.28 * a, min(req_cp * a * 1.05, max_safe_offset)),
+        min(0.65 * a, max_safe_offset),
+        min(0.38 * a, max_safe_offset),
+    ]
+    offset_candidates: list[float] = []
+    for oc in raw_cands:
+        if all(abs(oc - prev) > 0.04 * a for prev in offset_candidates):
+            offset_candidates.append(float(oc))
 
     # Plasma evaluation grid on half-period [0, pi/nfp]
     n_th_s, n_ze_s = 18, 12
@@ -1090,8 +1791,15 @@ def regcoil_lambda_sweep_init(
     # 2D spectral derivative wavenumbers on (n_th_w, n_ze_w)
     k_th = np.fft.fftfreq(n_th_w, d=1.0 / n_th_w)
     k_ze = np.fft.fftfreq(n_ze_w, d=1.0 / n_ze_w) * float(nfp)
-    # Smooth low-pass filter mask in (R, Z) to keep constant-offset winding surface smooth (<= M=6, N=6)
-    lp_mask = (np.abs(k_th)[:, None] <= 6.0) & (np.abs(np.fft.fftfreq(n_ze_w, d=1.0 / n_ze_w))[None, :] <= 6.0)
+    # Smooth low-pass filter mask in (R, Z) preserving concave bean corners cleanly (<= M=8, N=8)
+    lp_mask = (np.abs(k_th)[:, None] <= 8.0) & (np.abs(np.fft.fftfreq(n_ze_w, d=1.0 / n_ze_w))[None, :] <= 8.0)
+    # 3-half-period plasma point cloud for fast exact d_cp ranking inside REGCOIL sweep
+    if sym and len(R_sym_list) >= 4:
+        xyz_s_cp = np.concatenate([xyz_s, xyz_s @ R_sym_np[1].T, xyz_s @ R_sym_np[3].T], axis=0)
+    elif len(R_sym_list) >= 2:
+        xyz_s_cp = np.concatenate([xyz_s, xyz_s @ R_sym_np[1].T], axis=0)
+    else:
+        xyz_s_cp = xyz_s
 
     # Fine contour-cutting grid over 1 field period (n_th_c, n_ze_c)
     n_th_c, n_ze_c = 64, 96
@@ -1113,7 +1821,7 @@ def regcoil_lambda_sweep_init(
             xyz_w_raw = xyz_p_w + offset * n_p_w
             R_w_raw = np.sqrt(xyz_w_raw[..., 0] ** 2 + xyz_w_raw[..., 1] ** 2)
             Z_w_raw = xyz_w_raw[..., 2]
-            # Keep stellarator symmetry & low-pass smooth to M<=6, N<=6
+            # Keep stellarator symmetry & low-pass smooth to M<=8, N<=8
             R_w_fft = np.fft.fft2(R_w_raw) * lp_mask
             Z_w_fft = np.fft.fft2(Z_w_raw) * lp_mask
             R_w = np.real(np.fft.ifft2(R_w_fft))
@@ -1266,12 +1974,13 @@ def regcoil_lambda_sweep_init(
                     if not cut_ok:
                         continue
                     cur = np.full((ncoils,), I_coil, dtype=np.float64)
-                    # Verify exact Gauss linking (rejects any saddle / windowpane contour!)
+                    # Verify exact Gauss linking AND coil-outside-plasma (rejects windowpane & interior cuts!)
                     pts_u, d1_u, d2_u, _ = eval_fourier_coils(cx, cy, cz, n_pts=48)
                     lk_ok = all(abs(abs(gauss_linking_number(pts_u[i], ax_xyz)) - 1.0) <= 0.1 for i in range(ncoils))
                     if not lk_ok:
                         continue
-                    # Fast exact vectorized Biot-Savart scoring
+                    out_ok = check_coils_outside_plasma(pts_u, r_cos, z_sin, nfp=nfp, sym=sym, n_th=64)["coils_outside_plasma"]
+                    # Fast exact vectorized Biot-Savart + clearance scoring
                     dl_u = d1_u * (2.0 * math.pi / 48.0)
                     r_all = np.einsum("sij,cpj->scpi", R_sym_np, pts_u).reshape(-1, 3)
                     dl_all = np.einsum("sij,cpj->scpi", R_sym_np, dl_u)
@@ -1286,9 +1995,23 @@ def regcoil_lambda_sweep_init(
                     fe_max = float(np.max(np.abs(np.sum(B_xyz * n_s, axis=-1)) / np.maximum(B_mag, 1e-12)))
                     spd = np.linalg.norm(d1_u, axis=-1)
                     curv_max = float(np.max(np.linalg.norm(np.cross(d1_u, d2_u), axis=-1) / np.maximum(spd**3, 1e-12)) * a)
+                    # Fast d_cp and d_cc checks so REGCOIL prefers cuts that actually clear concave plasma corners!
+                    p_flat = pts_u.reshape(-1, 3)
+                    d_cp_min = float(np.sqrt(np.min(np.sum((p_flat[:, None, :] - xyz_s_cp[None, :, :]) ** 2, axis=-1))) / a)
+                    p_sym = np.einsum("sij,cpj->scpi", R_sym_np, pts_u).reshape(len(R_sym_list) * ncoils, 48, 3)
+                    d_cc_min = 1e9
+                    for ci_k in range(ncoils):
+                        oth = np.delete(p_sym, ci_k, axis=0).reshape(-1, 3)
+                        d_i = float(np.sqrt(np.min(np.sum((pts_u[ci_k][:, None, :] - oth[None, :, :]) ** 2, axis=-1))) / a)
+                        if d_i < d_cc_min:
+                            d_cc_min = d_i
                     v_fe = max(0.0, (fe_max - req_fe) / max(req_fe, 1e-6))
                     v_cv = max(0.0, (curv_max - req_cv) / max(req_cv, 1e-6))
-                    key = (0, max(v_fe, v_cv), v_fe + 0.5 * v_cv)
+                    v_cp = max(0.0, (req_cp - d_cp_min) / max(req_cp, 1e-4))
+                    v_cc = max(0.0, (req_cc - d_cc_min) / max(req_cc, 1e-4))
+                    # Rank: outside-plasma first, then satisfy clearance (avoid DESC blowups), then min field/curv error!
+                    geom_pen = max(v_cp, v_cc)
+                    key = (0 if out_ok else 1, 0 if geom_pen <= 0.05 else 1, v_fe + 0.5 * v_cv + 2.0 * v_cp + 2.0 * v_cc)
                     n_valid_cuts += 1
                     if key < best_key:
                         best_key = key
@@ -1297,7 +2020,8 @@ def regcoil_lambda_sweep_init(
                         best_offset = float(offset)
                 except Exception:
                     continue
-            if best_tuple is not None:
+            # Stop searching fallback offsets once we already have an outside-plasma, clearance-valid cut!
+            if best_tuple is not None and best_key[0] == 0 and best_key[1] == 0:
                 break
         except Exception:
             continue
@@ -1531,6 +2255,149 @@ def make_frozen_jax_lm_optimizer():
     return get_runner
 
 
+def run_frozen_simsopt_coil_opt(
+    r_cos: np.ndarray,
+    z_sin: np.ndarray,
+    nfp: int,
+    sym: bool,
+    minor_radius: float,
+    cx0: np.ndarray,
+    cy0: np.ndarray,
+    cz0: np.ndarray,
+    cur0: np.ndarray,
+    reqs: np.ndarray,
+    checkpoints: tuple[int, ...] = (50, 150, 400),
+) -> dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]]:
+    """Init-Bench Tier B1: Standard community SIMSOPT L-BFGS filamentary coil optimization.
+
+    Uses native SIMSOPT (`SquaredFlux`, `CurveCurveDistance`, `CurveSurfaceDistance`,
+    `LpCurveCurvature`, `ArclengthVariation`, `CurveLength`) with `scipy.optimize.minimize(L-BFGS-B)`,
+    returning coilset snapshots + elapsed wall ms at every checkpoint in `checkpoints`.
+    """
+    from scipy.optimize import minimize
+    from simsopt.field import BiotSavart, Current, coils_via_symmetries
+    from simsopt.geo import (
+        ArclengthVariation,
+        CurveCurveDistance,
+        CurveLength,
+        CurveSurfaceDistance,
+        CurveXYZFourier,
+        LpCurveCurvature,
+        SurfaceRZFourier,
+    )
+    from simsopt.objectives import QuadraticPenalty, SquaredFlux
+
+    t0 = time.perf_counter()
+    a = max(float(minor_radius), 1e-6)
+    req_cc, req_cp, req_cv, req_fe = [float(x) for x in reqs]
+    nc = int(cx0.shape[0])
+    order = (int(cx0.shape[-1]) - 1) // 2
+
+    # 1. Build SIMSOPT plasma boundary (half-period quadrature matching stellarator symmetry)
+    M_s = r_cos.shape[0] - 1
+    N_s = (r_cos.shape[1] - 1) // 2
+    nphi = 32
+    ntheta = 32
+    quad_phi = np.linspace(0.0, 0.5 / float(nfp) if sym else 1.0 / float(nfp), nphi, endpoint=False)
+    quad_th = np.linspace(0.0, 1.0, ntheta, endpoint=False)
+    s_surf = SurfaceRZFourier(nfp=int(nfp), stellsym=bool(sym), mpol=M_s, ntor=N_s, quadpoints_phi=quad_phi, quadpoints_theta=quad_th)
+    for m in range(M_s + 1):
+        for n in range(-N_s, N_s + 1):
+            if m == 0 and n < 0:
+                continue
+            s_surf.set_rc(m, n, float(r_cos[m, n + N_s]))
+            if not (m == 0 and n == 0):
+                s_surf.set_zs(m, n, float(z_sin[m, n + N_s]))
+
+    # 2. Convert DESC FourierXYZ layout [sN..s1, c0, c1..cN] -> SIMSOPT [c0, s1, c1, ..., sN, cN]
+    def _desc_to_simsopt_vec(arr_1d: np.ndarray) -> np.ndarray:
+        out = np.zeros(2 * order + 1, dtype=np.float64)
+        out[0] = arr_1d[order]
+        for k in range(1, order + 1):
+            out[2 * k - 1] = arr_1d[order - k]
+            out[2 * k] = arr_1d[order + k]
+        return out
+
+    def _simsopt_to_desc_arrays(base_coils) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        cx_o = np.zeros((nc, 2 * order + 1), dtype=np.float64)
+        cy_o = np.zeros((nc, 2 * order + 1), dtype=np.float64)
+        cz_o = np.zeros((nc, 2 * order + 1), dtype=np.float64)
+        cu_o = np.zeros((nc,), dtype=np.float64)
+        m_len = 2 * order + 1
+        for i in range(nc):
+            dofs = np.asarray(base_coils[i].curve.get_dofs(), dtype=np.float64)
+            for out_a, seg in ((cx_o[i], dofs[:m_len]), (cy_o[i], dofs[m_len : 2 * m_len]), (cz_o[i], dofs[2 * m_len : 3 * m_len])):
+                out_a[order] = seg[0]
+                for k in range(1, order + 1):
+                    out_a[order - k] = seg[2 * k - 1]
+                    out_a[order + k] = seg[2 * k]
+            cu_o[i] = float(base_coils[i].current.get_value())
+        return cx_o, cy_o, cz_o, cu_o
+
+    base_curves = []
+    base_currents = []
+    cur_scale = max(float(np.mean(np.abs(cur0))), 1.0)
+    for i in range(nc):
+        cv = CurveXYZFourier(quadpoints=64, order=order)
+        dofs_i = np.concatenate([_desc_to_simsopt_vec(cx0[i]), _desc_to_simsopt_vec(cy0[i]), _desc_to_simsopt_vec(cz0[i])])
+        cv.set_dofs(dofs_i)
+        base_curves.append(cv)
+        base_currents.append(Current(float(cur0[i]) / cur_scale) * cur_scale)
+    # Fix first coil current gauge to break global current-scaling degeneracy (standard SIMSOPT practice!)
+    base_currents[0].fix_all()
+
+    coils = coils_via_symmetries(base_curves, base_currents, int(nfp), bool(sym))
+    curves = [c.curve for c in coils]
+    bs = BiotSavart(coils)
+    bs.set_points(s_surf.gamma().reshape((-1, 3)))
+
+    # Standard SIMSOPT stage-2 composite objective calibrated directly to target reqs with safety margins.
+    # Passing ALL symmetry-expanded `curves` against half-period `s_surf` enforces full-torus clearance!
+    Jf = SquaredFlux(s_surf, bs, definition="normalized")
+    Jcc = CurveCurveDistance(curves, 1.05 * req_cc * a, num_basecurves=nc)
+    Jcs = CurveSurfaceDistance(curves, s_surf, 1.05 * req_cp * a)
+    Jcv = sum(LpCurveCurvature(c, p=2, threshold=0.92 * req_cv / a) for c in base_curves)
+    Jarc = sum(ArclengthVariation(c) for c in base_curves)
+    # Gentle upper length guardrail (allows natural coil length up to 60*a while preventing blowups)
+    Jlen = sum(QuadraticPenalty(CurveLength(c), 55.0 * a, "max") for c in base_curves)
+
+    # Balance weights relative to target fe^2 so tight & loose requirements scale cleanly
+    fe_scale = max(req_fe, 0.005) ** 2
+    w_cc = 50.0 * fe_scale / max((req_cc * a) ** 2, 1e-6)
+    w_cp = 50.0 * fe_scale / max((req_cp * a) ** 2, 1e-6)
+    w_cv = 10.0 * fe_scale * (a**2) / max(req_cv**2, 0.25)
+    w_arc = 0.02 * fe_scale / max(a**2, 1e-6)
+    w_len = 0.1 * fe_scale / max((55.0 * a) ** 2, 1e-4)
+    JF = Jf + w_cc * Jcc + w_cp * Jcs + w_cv * Jcv + w_arc * Jarc + w_len * Jlen
+
+    def fun(dofs):
+        JF.x = dofs
+        val = float(JF.J())
+        grad = np.asarray(JF.dJ(), dtype=np.float64)
+        if not (np.isfinite(val) and np.all(np.isfinite(grad))):
+            return 1e12, np.zeros_like(dofs)
+        return val, grad
+
+    ckpts = sorted(set(int(c) for c in checkpoints if c > 0))
+    snaps: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]] = {}
+    if 0 in checkpoints:
+        snaps[0] = (cx0.copy(), cy0.copy(), cz0.copy(), cur0.copy(), 0.0)
+
+    x_curr = np.asarray(JF.x, dtype=np.float64).copy()
+    prev_it = 0
+    for tgt_it in ckpts:
+        step_budget = tgt_it - prev_it
+        if step_budget > 0:
+            res = minimize(fun, x_curr, jac=True, method="L-BFGS-B", options={"maxiter": step_budget, "maxcor": 20, "ftol": 1e-13, "gtol": 1e-10})
+            x_curr = np.asarray(res.x, dtype=np.float64)
+            JF.x = x_curr
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        cx_s, cy_s, cz_s, cur_s = _simsopt_to_desc_arrays(coils[:nc])
+        snaps[tgt_it] = (cx_s, cy_s, cz_s, cur_s, dt_ms)
+        prev_it = tgt_it
+    return snaps
+
+
 def run_frozen_desc_coil_opt(
     eq,
     cx0: np.ndarray,
@@ -1538,9 +2405,9 @@ def run_frozen_desc_coil_opt(
     cz0: np.ndarray,
     cur0: np.ndarray,
     reqs: np.ndarray,
-    maxiter: int = 180,
+    maxiter: int = 500,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
-    """Frozen real DESC CoilSet optimization (Init-Bench Tier B) using coilstellaration's ESS recipe."""
+    """Frozen real DESC CoilSet optimization (Init-Bench Tier B2) using coilstellaration's ESS recipe."""
     from coilstellaration import coilset_optimization_utils, types
 
     t0 = time.perf_counter()

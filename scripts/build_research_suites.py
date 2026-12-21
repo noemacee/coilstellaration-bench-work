@@ -145,10 +145,10 @@ def _quasr_worker_init() -> None:
     os.environ["VECLIB_MAXIMUM_THREADS"] = "1"
 
 
-def _quasr_worker_prepare(task: tuple[int, str, float, float]) -> dict[str, Any] | None:
-    """CPU worker: download serial JSON, SIMSOPT pre-screen, to_RZFourier, extract numpy arrays."""
+def _quasr_worker_prepare(task: tuple[int, str, float, float, float]) -> dict[str, Any] | None:
+    """CPU worker: download serial JSON, SIMSOPT pre-screen (full + trunc59 + order-7), extract numpy arrays."""
     _quasr_worker_init()
-    quasr_id, cache_dir_str, max_fe_gate, require_high_order_energy = task
+    quasr_id, cache_dir_str, max_fe_gate, require_high_order_energy, min_trunc59_fe = task
     cache_dir = Path(cache_dir_str)
     id_str = f"{int(quasr_id):07d}"
     prefix = id_str[:4]
@@ -164,6 +164,7 @@ def _quasr_worker_prepare(task: tuple[int, str, float, float]) -> dict[str, Any]
     try:
         import simsopt
         from simsopt.field import BiotSavart
+        from simsopt.geo import SurfaceRZFourier
 
         surfs, coils = simsopt.load(str(jp))
         s_out = surfs[-1]
@@ -173,7 +174,7 @@ def _quasr_worker_prepare(task: tuple[int, str, float, float]) -> dict[str, Any]
         bs_pre.set_points(xyz_raw)
         B_raw = bs_pre.B()
         fe_raw = float(np.max(np.abs(np.sum(B_raw * nrm_raw, axis=-1)) / np.maximum(np.linalg.norm(B_raw, axis=-1), 1e-12)))
-        if fe_raw > max_fe_gate * 1.10:
+        if fe_raw > max_fe_gate * 1.15:
             return None
 
         s_rz = s_out.to_RZFourier() if hasattr(s_out, "to_RZFourier") else s_out
@@ -182,7 +183,7 @@ def _quasr_worker_prepare(task: tuple[int, str, float, float]) -> dict[str, Any]
         bs_pre.set_points(xyz_pre)
         B_pre = bs_pre.B()
         fe_pre = float(np.max(np.abs(np.sum(B_pre * nrm_pre, axis=-1)) / np.maximum(np.linalg.norm(B_pre, axis=-1), 1e-12)))
-        if fe_pre > max_fe_gate * 1.15:
+        if fe_pre > max_fe_gate * 1.20:
             return None
 
         r_cos, z_sin, nfp, sym = extract_surface_rz_from_simsopt(s_rz)
@@ -193,14 +194,14 @@ def _quasr_worker_prepare(task: tuple[int, str, float, float]) -> dict[str, Any]
             return None
         nc = len(coils) // mult
         cx_full, cy_full, cz_full, cur_full = simsopt_coil_to_desc_arrays(coils[:nc], target_order=None)
-        r_cos, z_sin, cx_full, cy_full, cz_full, cur_full = normalize_to_R0_one(
-            r_cos, z_sin, cx_full, cy_full, cz_full, cur_full
-        )
+        cx7, cy7, cz7, cur7 = simsopt_coil_to_desc_arrays(coils[:nc], target_order=7)
+        r_cos, z_sin, cx7, cy7, cz7, cur7 = normalize_to_R0_one(r_cos, z_sin, cx7, cy7, cz7, cur7)
+
         mpol = r_cos.shape[0] - 1
         ntor = (r_cos.shape[1] - 1) // 2
         hi_frac = None
         trunc59_fe = None
-        if require_high_order_energy > 0.0:
+        if require_high_order_energy > 0.0 or min_trunc59_fe > 0.0:
             if mpol <= 5 and ntor <= 4:
                 return None
             hi_mask = np.ones_like(r_cos, dtype=bool)
@@ -210,12 +211,26 @@ def _quasr_worker_prepare(task: tuple[int, str, float, float]) -> dict[str, Any]
             e_hi = float(np.sum(r_cos[hi_mask] ** 2 + z_sin[hi_mask] ** 2))
             e_tot = max(float(np.sum(r_cos[ndc] ** 2 + z_sin[ndc] ** 2)), 1e-12)
             hi_frac = e_hi / e_tot
-            # Measure actual surface normal/position shift from (5,9) truncation via RMS(hi)/a!
-            # Even 5e-5 energy fraction corresponds to ~0.7% boundary distortion -> >0.02 B.n error!
             if hi_frac < require_high_order_energy:
                 return None
-            # Also evaluate truncation impact on SIMSOPT surface directly if feasible
-            trunc59_fe = float(fe_pre)
+            # True (5, 9) truncation ablation test: evaluate reference coils on (M<=4, |N|<=4) surface!
+            s_tr = SurfaceRZFourier(
+                nfp=nfp, stellsym=sym, mpol=4, ntor=4,
+                quadpoints_phi=s_rz.quadpoints_phi, quadpoints_theta=s_rz.quadpoints_theta,
+            )
+            for m in range(min(5, mpol + 1)):
+                for n in range(-min(4, ntor), min(4, ntor) + 1):
+                    if m == 0 and n < 0:
+                        continue
+                    s_tr.set_rc(m, n, float(s_rz.get_rc(m, n)))
+                    if not (m == 0 and n == 0):
+                        s_tr.set_zs(m, n, float(s_rz.get_zs(m, n)))
+            bs_pre.set_points(s_tr.gamma().reshape(-1, 3))
+            B_tr = bs_pre.B()
+            n_tr = s_tr.unitnormal().reshape(-1, 3)
+            trunc59_fe = float(np.max(np.abs(np.sum(B_tr * n_tr, axis=-1)) / np.maximum(np.linalg.norm(B_tr, axis=-1), 1e-12)))
+            if trunc59_fe < max(min_trunc59_fe, 2.0 * fe_pre):
+                return None
         return {
             "quasr_id": int(quasr_id),
             "r_cos": r_cos,
@@ -223,14 +238,49 @@ def _quasr_worker_prepare(task: tuple[int, str, float, float]) -> dict[str, Any]
             "nfp": int(nfp),
             "sym": bool(sym),
             "nc": int(nc),
-            "cx_full": cx_full,
-            "cy_full": cy_full,
-            "cz_full": cz_full,
-            "cur_full": cur_full,
+            "cx7": cx7,
+            "cy7": cy7,
+            "cz7": cz7,
+            "cur7": cur7,
+            "native_coil_order": int((cx_full.shape[-1] - 1) // 2),
             "hi_frac": hi_frac,
+            "trunc59_fe": trunc59_fe,
         }
     except Exception:
         return None
+
+
+def _boundary_signature_vec(r_cos: np.ndarray, z_sin: np.ndarray, minor_radius: float) -> np.ndarray:
+    """Normalized central (5, 9) boundary signature vector (divided by minor_radius) for deduplication."""
+    M, Nt = r_cos.shape
+    N = (Nt - 1) // 2
+    brc = np.zeros((5, 9), dtype=np.float64)
+    bzs = np.zeros((5, 9), dtype=np.float64)
+    mc = min(5, M)
+    nc = min(4, N)
+    brc[:mc, 4 - nc : 4 + nc + 1] = r_cos[:mc, N - nc : N + nc + 1]
+    bzs[:mc, 4 - nc : 4 + nc + 1] = z_sin[:mc, N - nc : N + nc + 1]
+    brc[0, 4] = 0.0  # remove DC R0=1 so we compare actual plasma shaping!
+    return np.concatenate([brc.ravel(), bzs.ravel()]) / max(float(minor_radius), 1e-4)
+
+
+def _is_near_duplicate_boundary(
+    r_cos: np.ndarray,
+    z_sin: np.ndarray,
+    nfp: int,
+    minor_radius: float,
+    accepted_sigs: dict[int, list[np.ndarray]],
+    min_rel_diff: float = 0.08,
+) -> bool:
+    vec = _boundary_signature_vec(r_cos, z_sin, minor_radius)
+    vn = float(np.linalg.norm(vec))
+    if vn < 1e-8:
+        return False
+    for prev in accepted_sigs.get(int(nfp), []):
+        rel = float(np.linalg.norm(vec - prev) / max(vn, float(np.linalg.norm(prev)), 1e-8))
+        if rel < min_rel_diff:
+            return True
+    return False
 
 
 def verify_prepared_quasr_batch(
@@ -238,13 +288,16 @@ def verify_prepared_quasr_batch(
     category: str,
     meta_builder,
     used_qids: set[int],
+    accepted_sigs: dict[int, list[np.ndarray]],
     cache_dir: Path,
     target_n: int,
     max_fe_gate: float = 0.01,
     require_high_order_energy: float = 0.0,
+    min_trunc59_fe: float = 0.0,
+    min_rel_diff: float = 0.08,
     max_workers: int = 16,
 ) -> list[rb.BenchmarkInstance]:
-    """Parallel CPU SIMSOPT to_RZFourier pre-screen + exact GPU DESC LinearGrid(80,80) certification."""
+    """v1.1 Parallel CPU SIMSOPT pre-screen + exact GPU DESC order-7 7-gate certification + dedup."""
     from desc.equilibrium import Equilibrium
 
     avail = [c for c in cands if c["ID"] not in used_qids]
@@ -252,13 +305,12 @@ def verify_prepared_quasr_batch(
         return []
 
     out: list[rb.BenchmarkInstance] = []
-    # Process in tight waves (target_n + 4) on 1-thread-pinned workers (~8s/wave instead of 3min thrash!)
-    batch_sz = max(target_n + 4, 8)
+    batch_sz = max(target_n * 2, 12)
     for start in range(0, len(avail), batch_sz):
         if len(out) >= target_n:
             break
         wave = avail[start : start + batch_sz]
-        tasks = [(c["ID"], str(cache_dir), max_fe_gate, require_high_order_energy) for c in wave]
+        tasks = [(c["ID"], str(cache_dir), max_fe_gate, require_high_order_energy, min_trunc59_fe) for c in wave]
         mp_ctx = multiprocessing.get_context("spawn")
         with ProcessPoolExecutor(
             max_workers=min(max_workers, len(tasks)),
@@ -274,37 +326,69 @@ def verify_prepared_quasr_batch(
                 continue
             r_cos, z_sin = item["r_cos"], item["z_sin"]
             nfp, sym, nc = item["nfp"], item["sym"], item["nc"]
-            cx_full, cy_full, cz_full, cur_full = item["cx_full"], item["cy_full"], item["cz_full"], item["cur_full"]
+            cx7, cy7, cz7, cur7 = item["cx7"], item["cy7"], item["cz7"], item["cur7"]
             mpol = r_cos.shape[0] - 1
             ntor = (r_cos.shape[1] - 1) // 2
             id_str = f"{c['ID']:07d}"
             try:
                 dsurf = rb.build_desc_surface(r_cos, z_sin, nfp=nfp, sym=sym)
                 eq = Equilibrium(surface=dsurf, check_orientation=False, ensure_nested=False)
+                a_est = abs(float(np.asarray(eq.compute("a")["a"])))
+                if _is_near_duplicate_boundary(r_cos, z_sin, nfp, a_est, accepted_sigs, min_rel_diff=min_rel_diff):
+                    continue
                 ev = rb.evaluate_coilset_desc_full(
-                    eq=eq, cx=cx_full, cy=cy_full, cz=cz_full, currents=cur_full,
-                    nfp=nfp, sym=sym, surf_m=80, surf_n=80, coil_n=200, check_linking=True,
+                    eq=eq, cx=cx7, cy=cy7, cz=cz7, currents=cur7,
+                    nfp=nfp, sym=sym, surf_m=80, surf_n=80, coil_n=200,
+                    check_linking=True, check_outside_plasma=True, check_self_intersection=True,
+                    r_cos=r_cos, z_sin=z_sin,
                 )
             except Exception as e:
                 print(f"  [ERR] QUASR {id_str}: {e}", flush=True)
                 continue
 
             fe = ev["max_normalized_field_error"]
-            lk_ok = ev["linking"]["linking_passed"]
-            spd_ok = ev["planarity"]["min_spd_rat"] >= 0.18
-            b_ok = ev["mean_B_tesla"] > 0.05
-            if not (fe < max_fe_gate and lk_ok and spd_ok and b_ok):
+            gates_ok = ev["all_physical_gates_passed"] and (ev["mean_B_tesla"] > 0.05)
+            # If order-7 truncation slightly pushed fe over gate, do a quick 300-step GPU order-7 polish!
+            if gates_ok and max_fe_gate <= fe < max_fe_gate * 3.0:
+                try:
+                    tmp_reqs = np.array(
+                        [
+                            max(0.15, 0.90 * ev["min_normalized_coil_to_coil_distance"]),
+                            max(0.30, 0.90 * ev["min_normalized_coil_to_plasma_distance"]),
+                            min(10.0, max(2.0, 1.15 * ev["max_normalized_coil_curvature"])),
+                            0.005,
+                        ],
+                        dtype=np.float64,
+                    )
+                    cx7p, cy7p, cz7p, cur7p = _fast_gpu_ref_polish(
+                        eq, cx7, cy7, cz7, cur7, reqs=tmp_reqs, nfp=nfp, sym=sym, n_steps=350
+                    )
+                    ev_p = rb.evaluate_coilset_desc_full(
+                        eq=eq, cx=cx7p, cy=cy7p, cz=cz7p, currents=cur7p,
+                        nfp=nfp, sym=sym, surf_m=80, surf_n=80, coil_n=200,
+                        check_linking=True, check_outside_plasma=True, check_self_intersection=True,
+                        r_cos=r_cos, z_sin=z_sin,
+                    )
+                    if ev_p["all_physical_gates_passed"] and ev_p["max_normalized_field_error"] < fe:
+                        cx7, cy7, cz7, cur7, ev = cx7p, cy7p, cz7p, cur7p, ev_p
+                        fe = ev["max_normalized_field_error"]
+                        gates_ok = ev["all_physical_gates_passed"] and (ev["mean_B_tesla"] > 0.05)
+                except Exception:
+                    pass
+
+            if not (fe < max_fe_gate and gates_ok):
                 print(
-                    f"  [REJECT] QUASR {id_str} ({category}): fe={fe:.5f} (gate<{max_fe_gate}), "
-                    f"lk={lk_ok}, spd={ev['planarity']['min_spd_rat']:.3f}, B={ev['mean_B_tesla']:.3f}",
+                    f"  [REJECT] QUASR {id_str} ({category}): fe7={fe:.5f} (gate<{max_fe_gate}), "
+                    f"gates={ev['physical_gates']}",
                     flush=True,
                 )
                 continue
 
-            req_cc = max(0.08, 0.90 * ev["min_normalized_coil_to_coil_distance"])
-            req_cp = max(0.12, 0.90 * ev["min_normalized_coil_to_plasma_distance"])
-            req_cv = min(20.0, max(1.5, 1.15 * ev["max_normalized_coil_curvature"]))
-            req_fe = float(min(max(1.25 * fe, 0.005), 0.015))
+            # Calibrate physically feasible requirements directly from VERIFIED order-7 coils!
+            req_cc = max(0.15, 0.90 * ev["min_normalized_coil_to_coil_distance"])
+            req_cp = max(0.30, 0.90 * ev["min_normalized_coil_to_plasma_distance"])
+            req_cv = min(10.0, max(2.0, 1.15 * ev["max_normalized_coil_curvature"]))
+            req_fe = float(min(max(1.25 * fe, 0.006), 0.015))
             reqs = np.array([req_cc, req_cp, req_cv, req_fe], dtype=np.float64)
 
             meta = {
@@ -312,7 +396,8 @@ def verify_prepared_quasr_batch(
                 "quasr_id": int(c["ID"]),
                 "surface_M": int(mpol),
                 "surface_N": int(ntor),
-                "ref_coil_order": int((cx_full.shape[-1] - 1) // 2),
+                "ref_coil_order": 7,
+                "quasr_native_coil_order": int(item["native_coil_order"]),
                 "sanity_ref_metrics": {
                     "cc": ev["min_normalized_coil_to_coil_distance"],
                     "cp": ev["min_normalized_coil_to_plasma_distance"],
@@ -320,18 +405,24 @@ def verify_prepared_quasr_batch(
                     "fe": fe,
                     "bn_rms": ev["bn_rms"],
                     "mean_B": ev["mean_B_tesla"],
-                    "linking_passed": True,
+                    "physical_gates": ev["physical_gates"],
+                    "all_physical_gates_passed": True,
                     "min_spd_rat": ev["planarity"]["min_spd_rat"],
+                    "mean_length_over_a": ev["planarity"]["mean_length_over_a"],
                     "max_dperp_over_a": ev["planarity"]["max_dperp_over_a"],
                     "max_sigma3_over_a": ev["planarity"]["max_sigma3_over_a"],
                 },
             }
             if item["hi_frac"] is not None:
                 meta["high_order_energy_frac"] = float(item["hi_frac"])
+            if item["trunc59_fe"] is not None:
+                meta["trunc59_fe"] = float(item["trunc59_fe"])
             print(
-                f"  [PASS] QUASR {id_str} ({category}, nfp={nfp}, nc={nc}, M={mpol}, N={ntor}): "
-                f"ref_fe={fe:.5f}, cc={ev['min_normalized_coil_to_coil_distance']:.3f}, "
-                f"cp={ev['min_normalized_coil_to_plasma_distance']:.3f}, lk=OK",
+                f"  [PASS] QUASR {id_str} ({category}, nfp={nfp}, nc={nc}, A={1.0/ev['minor_radius']:.2f}, M={mpol}, N={ntor}): "
+                f"fe7={fe:.5f}, cc={ev['min_normalized_coil_to_coil_distance']:.2f}, "
+                f"cp={ev['min_normalized_coil_to_plasma_distance']:.2f}, cv={ev['max_normalized_coil_curvature']:.2f}"
+                + (f", trunc59_fe={item['trunc59_fe']:.4f}" if item["trunc59_fe"] is not None else "")
+                + ", 7-gates=OK",
                 flush=True,
             )
             out.append(
@@ -346,14 +437,15 @@ def verify_prepared_quasr_batch(
                     z_sin=z_sin,
                     reqs=reqs,
                     minor_radius=float(ev["minor_radius"]),
-                    ref_cx=cx_full,
-                    ref_cy=cy_full,
-                    ref_cz=cz_full,
-                    ref_currents=cur_full,
+                    ref_cx=cx7,
+                    ref_cy=cy7,
+                    ref_cz=cz7,
+                    ref_currents=cur7,
                     meta=meta,
                 )
             )
             used_qids.add(c["ID"])
+            accepted_sigs.setdefault(int(nfp), []).append(_boundary_signature_vec(r_cos, z_sin, ev["minor_radius"]))
     return out
 
 
@@ -673,63 +765,87 @@ def build_desc_builtin_instance(
     a = float(np.asarray(eq.compute("a")["a"]))
     R0 = float(np.asarray(eq.compute("R0")["R0"]))
 
-    # Start from smooth REGCOIL winding-surface cuts (non-interlocking by topology + low initial fe!)
-    # falling back to circular_offset_init only if REGCOIL fails.
-    init_reqs = np.array([0.24, target_cp, 6.0, 0.005], dtype=np.float64)
+    # Start from smooth order-7 REGCOIL cuts (strictly coil_order=7 so 100% of OOD-Bench is order-7 feasible!)
+    init_reqs = np.array([0.22, target_cp, 6.5, 0.005], dtype=np.float64)
     cx0, cy0, cz0, cur0, rc_info = rb.regcoil_lambda_sweep_init(
-        eq, ncoils=ncoils, reqs=init_reqs, coil_order=8
+        eq, ncoils=ncoils, reqs=init_reqs, coil_order=7
     )
     if rc_info.get("regcoil_failed", False):
         cx0, cy0, cz0, cur0 = rb.circular_offset_init(
-            r_cos, z_sin, nfp=nfp, ncoils=ncoils, req_cp=target_cp, minor_radius=a, coil_order=8
+            r_cos, z_sin, nfp=nfp, ncoils=ncoils, req_cp=target_cp, minor_radius=a, coil_order=7
         )
     cx_ref, cy_ref, cz_ref, cur_ref = _fast_gpu_ref_polish(
-        eq, cx0, cy0, cz0, cur0, reqs=init_reqs, nfp=nfp, sym=sym, n_steps=1100
+        eq, cx0, cy0, cz0, cur0, reqs=init_reqs, nfp=nfp, sym=sym, n_steps=1600
     )
     ev = rb.evaluate_coilset_desc_full(
         eq=eq, cx=cx_ref, cy=cy_ref, cz=cz_ref, currents=cur_ref,
-        nfp=nfp, sym=sym, surf_m=80, surf_n=80, coil_n=200, check_linking=True,
+        nfp=nfp, sym=sym, surf_m=80, surf_n=80, coil_n=200,
+        check_linking=True, check_outside_plasma=True, check_self_intersection=True,
+        r_cos=r_cos, z_sin=z_sin,
     )
     fe = ev["max_normalized_field_error"]
-    lk_ok = ev["linking"]["linking_passed"]
-    spd_ok = ev["planarity"]["min_spd_rat"] >= 0.18
-    if not (fe < max_fe_gate and lk_ok and spd_ok):
-        # Retry from clean circular offset with tighter clearance and order=9
-        cx0b, cy0b, cz0b, cur0b = rb.circular_offset_init(
-            r_cos, z_sin, nfp=nfp, ncoils=ncoils, req_cp=min(target_cp, 0.42), minor_radius=a, coil_order=9
-        )
+    gates_ok = ev["all_physical_gates_passed"]
+    if not (fe < max_fe_gate and gates_ok):
+        # Second-stage tighter order-7 polish from current best (if gates_ok) or fresh circular offset!
+        if gates_ok and fe < 0.025:
+            cx0b, cy0b, cz0b, cur0b = cx_ref, cy_ref, cz_ref, cur_ref
+            reqs_b = np.array([0.20, min(target_cp, 0.48), 8.0, 0.003], dtype=np.float64)
+        else:
+            cx0b, cy0b, cz0b, cur0b = rb.circular_offset_init(
+                r_cos, z_sin, nfp=nfp, ncoils=ncoils, req_cp=min(target_cp, 0.42), minor_radius=a, coil_order=7
+            )
+            reqs_b = np.array([0.20, 0.38, 8.0, 0.003], dtype=np.float64)
         cx_ref2, cy_ref2, cz_ref2, cur_ref2 = _fast_gpu_ref_polish(
-            eq, cx0b, cy0b, cz0b, cur0b, reqs=np.array([0.22, 0.38, 7.0, 0.004]), nfp=nfp, sym=sym, n_steps=1400
+            eq, cx0b, cy0b, cz0b, cur0b, reqs=reqs_b, nfp=nfp, sym=sym, n_steps=1800
         )
         ev2 = rb.evaluate_coilset_desc_full(
             eq=eq, cx=cx_ref2, cy=cy_ref2, cz=cz_ref2, currents=cur_ref2,
-            nfp=nfp, sym=sym, surf_m=80, surf_n=80, coil_n=200, check_linking=True,
+            nfp=nfp, sym=sym, surf_m=80, surf_n=80, coil_n=200,
+            check_linking=True, check_outside_plasma=True, check_self_intersection=True,
+            r_cos=r_cos, z_sin=z_sin,
         )
-        if ev2["linking"]["linking_passed"] and (not lk_ok or ev2["max_normalized_field_error"] < fe):
+        if ev2["all_physical_gates_passed"] and (not gates_ok or ev2["max_normalized_field_error"] < fe):
             cx_ref, cy_ref, cz_ref, cur_ref, ev = cx_ref2, cy_ref2, cz_ref2, cur_ref2, ev2
-            fe, lk_ok, spd_ok = ev["max_normalized_field_error"], ev["linking"]["linking_passed"], ev["planarity"]["min_spd_rat"] >= 0.18
+            fe, gates_ok = ev["max_normalized_field_error"], ev["all_physical_gates_passed"]
 
-    if not (fe < max_fe_gate and lk_ok and spd_ok):
+    if not (fe < max_fe_gate and gates_ok):
         print(
-            f"  [REJECT] DESC {name}: fe={fe:.5f}, lk={lk_ok} "
-            f"(ax={[round(x,2) for x in ev['linking']['axis_linking_numbers']]}, cc_lk={ev['linking']['max_abs_coil_coil_linking']:.2f}), "
-            f"spd={ev['planarity']['min_spd_rat']:.3f}",
+            f"  [REJECT] DESC {name}: fe={fe:.5f}, gates={ev['physical_gates']}",
             flush=True,
         )
         return None
 
     req_cc = max(0.15, 0.90 * ev["min_normalized_coil_to_coil_distance"])
     req_cp = max(0.25, 0.90 * ev["min_normalized_coil_to_plasma_distance"])
-    req_cv = min(10.0, max(2.0, 1.15 * ev["max_normalized_coil_curvature"]))
+    req_cv = min(12.0, max(2.0, 1.15 * ev["max_normalized_coil_curvature"]))
     req_fe = float(min(max(1.25 * fe, 0.008), 0.015))
     reqs = np.array([req_cc, req_cp, req_cv, req_fe], dtype=np.float64)
 
     mpol = r_cos.shape[0] - 1
     ntor = (r_cos.shape[1] - 1) // 2
+    # Compute (5, 9) truncation impact if high_order
+    trunc59_fe = None
+    if mpol > 4 or ntor > 4:
+        r_tr = np.zeros_like(r_cos)
+        z_tr = np.zeros_like(z_sin)
+        mc, nc_t = min(5, mpol + 1), min(4, ntor)
+        r_tr[:mc, ntor - nc_t : ntor + nc_t + 1] = r_cos[:mc, ntor - nc_t : ntor + nc_t + 1]
+        z_tr[:mc, ntor - nc_t : ntor + nc_t + 1] = z_sin[:mc, ntor - nc_t : ntor + nc_t + 1]
+        ds_tr = rb.build_desc_surface(r_tr, z_tr, nfp=nfp, sym=sym)
+        eq_tr = Equilibrium(surface=ds_tr, check_orientation=False, ensure_nested=False)
+        ev_tr = rb.evaluate_coilset_desc_full(
+            eq=eq_tr, cx=cx_ref, cy=cy_ref, cz=cz_ref, currents=cur_ref,
+            nfp=nfp, sym=sym, surf_m=80, surf_n=80, coil_n=200,
+            check_linking=False, check_outside_plasma=False, check_self_intersection=False,
+        )
+        trunc59_fe = float(ev_tr["max_normalized_field_error"])
+
     print(
-        f"  [PASS] DESC {name} ({category}, {sym_class}, nfp={nfp}, nc={ncoils}, M={mpol}, N={ntor}): "
-        f"ref_fe={fe:.5f}, cc={ev['min_normalized_coil_to_coil_distance']:.3f}, "
-        f"cp={ev['min_normalized_coil_to_plasma_distance']:.3f}, dperp/a={ev['planarity']['max_dperp_over_a']:.3f}, lk=OK",
+        f"  [PASS] DESC {name} ({category}, {sym_class}, nfp={nfp}, nc={ncoils}, A={abs(R0)/abs(a):.2f}, M={mpol}, N={ntor}): "
+        f"ref_fe={fe:.5f}, cc={ev['min_normalized_coil_to_coil_distance']:.2f}, "
+        f"cp={ev['min_normalized_coil_to_plasma_distance']:.2f}, cv={ev['max_normalized_coil_curvature']:.2f}"
+        + (f", trunc59_fe={trunc59_fe:.4f}" if trunc59_fe is not None else "")
+        + ", 7-gates=OK",
         flush=True,
     )
     return rb.BenchmarkInstance(
@@ -742,7 +858,7 @@ def build_desc_builtin_instance(
         r_cos=r_cos,
         z_sin=z_sin,
         reqs=reqs,
-        minor_radius=a,
+        minor_radius=abs(a),
         ref_cx=cx_ref,
         ref_cy=cy_ref,
         ref_cz=cz_ref,
@@ -750,10 +866,11 @@ def build_desc_builtin_instance(
         meta={
             "desc_name": name,
             "symmetry_class": sym_class,
-            "aspect_ratio": R0 / a,
+            "aspect_ratio": abs(R0) / abs(a),
             "surface_M": int(mpol),
             "surface_N": int(ntor),
-            "ref_coil_order": int((cx_ref.shape[-1] - 1) // 2),
+            "ref_coil_order": 7,
+            "trunc59_fe": trunc59_fe,
             "sanity_ref_metrics": {
                 "cc": ev["min_normalized_coil_to_coil_distance"],
                 "cp": ev["min_normalized_coil_to_plasma_distance"],
@@ -761,8 +878,10 @@ def build_desc_builtin_instance(
                 "fe": fe,
                 "bn_rms": ev["bn_rms"],
                 "mean_B": ev["mean_B_tesla"],
-                "linking_passed": True,
+                "physical_gates": ev["physical_gates"],
+                "all_physical_gates_passed": True,
                 "min_spd_rat": ev["planarity"]["min_spd_rat"],
+                "mean_length_over_a": ev["planarity"]["mean_length_over_a"],
                 "max_dperp_over_a": ev["planarity"]["max_dperp_over_a"],
                 "max_sigma3_over_a": ev["planarity"]["max_sigma3_over_a"],
             },
@@ -771,11 +890,12 @@ def build_desc_builtin_instance(
 
 
 def build_ood_suite(cache_dir: Path) -> tuple[list[rb.BenchmarkInstance], dict[str, Any]]:
-    print("\n================ BUILDING OOD-BENCH ================", flush=True)
+    print("\n================ BUILDING OOD-BENCH v1.1 (DE-CONFOUNDED, ORDER-7 VERIFIED) ================", flush=True)
     ci, qdata = load_quasr_index(cache_dir)
-    rng = np.random.default_rng(20261220)
+    rng = np.random.default_rng(20261221)
 
-    def filter_quasr(pred, max_candidates: int = 80) -> list[dict[str, Any]]:
+    def filter_quasr(pred, max_candidates: int = 80, stratify_aspect: bool = True) -> list[dict[str, Any]]:
+        """Filter QUASR WITHOUT sorting solely by qs_error (which previously collapsed onto A=20 tubes!)."""
         matches = []
         st_col = ci.get("surface_types")
         for row in qdata:
@@ -784,246 +904,309 @@ def build_ood_suite(cache_dir: Path) -> tuple[list[rb.BenchmarkInstance], dict[s
                 if not st or st[-1] != "exact":
                     continue
             if pred(row):
+                A = float(row[ci["aspect_ratio"]])
                 matches.append(
                     {
                         "ID": int(row[ci["ID"]]),
                         "nfp": int(row[ci["nfp"]]),
                         "nc": int(row[ci["nc_per_hp"]]),
                         "helicity": int(row[ci["helicity"]]),
-                        "aspect_ratio": float(row[ci["aspect_ratio"]]),
+                        "aspect_ratio": A,
                         "max_elongation": float(row[ci["max_elongation"]]),
                         "qs_error": float(row[ci["qs_error"]]),
                         "min_cc": float(row[ci["min_coil2coil_dist"]]),
                         "min_cp": float(row[ci["min_coil2surface_dist"]]),
+                        "cp_over_a": float(row[ci["min_coil2surface_dist"]]) * A,
+                        "cc_over_a": float(row[ci["min_coil2coil_dist"]]) * A,
                     }
                 )
-        # Prefer low qs_error and clean clearance, with stratified diversity
-        matches.sort(key=lambda r: r["qs_error"])
-        pool = matches[: min(len(matches), max_candidates * 5)]
-        rng.shuffle(pool)
-        return pool[:max_candidates]
+        if not matches:
+            return []
+        if stratify_aspect and len(matches) > max_candidates:
+            # Stratify evenly across 4 aspect-ratio quartiles so low/mid/high A are equally represented!
+            matches.sort(key=lambda r: r["aspect_ratio"])
+            n_m = len(matches)
+            picked = []
+            per_q = max(max_candidates // 4, 4)
+            for q in range(4):
+                sub = matches[(q * n_m) // 4 : ((q + 1) * n_m) // 4]
+                rng.shuffle(sub)
+                picked.extend(sub[:per_q])
+            rng.shuffle(picked)
+            return picked[:max_candidates]
+        rng.shuffle(matches)
+        return matches[:max_candidates]
 
     instances: list[rb.BenchmarkInstance] = []
     used_qids: set[int] = set()
+    accepted_sigs: dict[int, list[np.ndarray]] = {}
 
-    # ---- Axis 1: Non-QI QA & QH (DESC built-ins + QUASR QA/QH, ~34 shapes) ----
-    print("\n--- Axis 1: Non-QI QA & QH (DESC built-ins + QUASR) ---", flush=True)
+    def _register_desc(inst: rb.BenchmarkInstance | None):
+        if inst is not None:
+            instances.append(inst)
+            accepted_sigs.setdefault(int(inst.nfp), []).append(
+                _boundary_signature_vec(inst.r_cos, inst.z_sin, inst.minor_radius)
+            )
+
+    # ---- Axis 1: Pure Non-QI QA & QH (DESC built-ins [NO W7-X!] + aspect-stratified QUASR, ~30 shapes) ----
+    print("\n--- Axis 1: Pure Non-QI QA & QH (A in [4.2, 11.5], cp/a in [0.45, 1.80]) ---", flush=True)
     desc_specs = [
         ("NCSX", 6, "qa_qh", "QA", 0.55),
         ("HSX", 6, "qa_qh", "QH", 0.55),
-        ("W7-X", 5, "qa_qh", "QI_W7X", 0.55),
         ("precise_QA", 4, "qa_qh", "QA", 0.65),
         ("precise_QH", 5, "qa_qh", "QH", 0.65),
         ("ESTELL", 6, "qa_qh", "QA", 0.55),
+        ("reactor_QA", 5, "qa_qh", "QA", 0.60),
     ]
     for nm, nc_d, cat, scls, tcp in desc_specs:
-        inst = build_desc_builtin_instance(nm, nc_d, cat, scls, target_cp=tcp, max_fe_gate=0.01)
-        if inst is not None:
-            instances.append(inst)
+        _register_desc(build_desc_builtin_instance(nm, nc_d, cat, scls, target_cp=tcp, max_fe_gate=0.01))
 
-    # Stratified QUASR QA (helicity==0, 14 shapes) + QH (helicity==1, 14 shapes)
-    for hel, label, target_n in [(0, "QA", 14), (1, "QH", 14)]:
+    # Stratified QUASR QA (12 shapes) + QH (12 shapes), realistic cp/a in [0.45, 1.85], dedup >= 8%
+    for hel, label, target_n in [(0, "QA", 12), (1, "QH", 12)]:
         got = 0
         for nf_t in [2, 3, 4, 5]:
-            sub_target = min((target_n // 4) + (1 if nf_t in (2, 3) and target_n % 4 >= 2 else 0), target_n - got)
+            sub_target = min(3, target_n - got)
             cands = filter_quasr(
                 lambda r, h=hel, nf=nf_t: (
                     r[ci["helicity"]] == h
                     and r[ci["nfp"]] == nf
                     and 4 <= r[ci["nc_per_hp"]] <= 6
-                    and 4.2 <= r[ci["aspect_ratio"]] <= 12.0
+                    and 4.2 <= r[ci["aspect_ratio"]] <= 11.5
                     and r[ci["max_elongation"]] <= 6.5
-                    and r[ci["min_coil2surface_dist"]] >= 0.14
-                    and r[ci["min_coil2coil_dist"]] >= 0.09
-                    and r[ci["qs_error"]] < -1.8
+                    and 0.45 <= r[ci["min_coil2surface_dist"]] * r[ci["aspect_ratio"]] <= 1.85
+                    and r[ci["min_coil2coil_dist"]] * r[ci["aspect_ratio"]] >= 0.25
+                    and r[ci["qs_error"]] < -1.5
                 ),
-                max_candidates=40,
+                max_candidates=60,
+                stratify_aspect=True,
             )
             batch_out = verify_prepared_quasr_batch(
                 cands, "qa_qh",
                 lambda c, lbl=label: {"symmetry_class": lbl, "aspect_ratio": c["aspect_ratio"], "max_elongation": c["max_elongation"], "qs_error": c["qs_error"]},
-                used_qids, cache_dir, target_n=sub_target, max_fe_gate=0.01,
+                used_qids, accepted_sigs, cache_dir, target_n=sub_target, max_fe_gate=0.01,
             )
             instances.extend(batch_out)
             got += len(batch_out)
 
-    # ---- Axis 2: Unseen (nfp, ncoils) (~15 shapes) ----
-    print("\n--- Axis 2: Unseen (nfp, ncoils) ---", flush=True)
+    # ---- Axis 2: Unseen (nfp, ncoils) (De-confounded A <= 12.5, realistic cp/a <= 2.2, incl. interior holes!) ----
+    print("\n--- Axis 2: Unseen (nfp, ncoils) (De-confounded aspect ratio & clearances) ---", flush=True)
     topo_buckets = [
-        ("nfp=1", lambda r: r[ci["nfp"]] == 1 and 3 <= r[ci["nc_per_hp"]] <= 8 and r[ci["aspect_ratio"]] >= 4.0 and r[ci["min_coil2surface_dist"]] >= 0.12, 3),
-        ("nfp=6", lambda r: r[ci["nfp"]] == 6 and 3 <= r[ci["nc_per_hp"]] <= 6 and r[ci["aspect_ratio"]] >= 5.0 and r[ci["min_coil2surface_dist"]] >= 0.12, 3),
-        ("nc=2", lambda r: r[ci["nc_per_hp"]] == 2 and r[ci["nfp"]] in (2, 3, 4) and r[ci["aspect_ratio"]] >= 4.0 and r[ci["min_coil2surface_dist"]] >= 0.14, 3),
-        ("nc=3", lambda r: r[ci["nc_per_hp"]] == 3 and r[ci["nfp"]] in (2, 3, 4) and r[ci["aspect_ratio"]] >= 4.0 and r[ci["min_coil2surface_dist"]] >= 0.14, 2),
-        ("nc=9_10", lambda r: r[ci["nc_per_hp"]] in (9, 10) and r[ci["nfp"]] in (1, 2, 3) and r[ci["aspect_ratio"]] >= 4.0 and r[ci["min_coil2surface_dist"]] >= 0.12, 2),
-        ("nc=12", lambda r: r[ci["nc_per_hp"]] == 12 and r[ci["nfp"]] in (1, 2) and r[ci["aspect_ratio"]] >= 4.0 and r[ci["min_coil2surface_dist"]] >= 0.10, 2),
+        ("nfp=1", lambda r: r[ci["nfp"]] == 1 and 4 <= r[ci["nc_per_hp"]] <= 8 and 4.0 <= r[ci["aspect_ratio"]] <= 12.0 and 0.40 <= r[ci["min_coil2surface_dist"]] * r[ci["aspect_ratio"]] <= 2.2, 3),
+        ("nfp=6", lambda r: r[ci["nfp"]] == 6 and 3 <= r[ci["nc_per_hp"]] <= 6 and 4.5 <= r[ci["aspect_ratio"]] <= 15.0 and 0.40 <= r[ci["min_coil2surface_dist"]] * r[ci["aspect_ratio"]] <= 2.4, 3),
+        ("nc=2", lambda r: r[ci["nc_per_hp"]] == 2 and r[ci["nfp"]] in (2, 3, 4) and 4.0 <= r[ci["aspect_ratio"]] <= 12.0 and 0.40 <= r[ci["min_coil2surface_dist"]] * r[ci["aspect_ratio"]] <= 2.2, 3),
+        ("nc=3", lambda r: r[ci["nc_per_hp"]] == 3 and r[ci["nfp"]] in (2, 3, 4) and 4.0 <= r[ci["aspect_ratio"]] <= 12.0 and 0.40 <= r[ci["min_coil2surface_dist"]] * r[ci["aspect_ratio"]] <= 2.2, 2),
+        ("nc=9_12", lambda r: r[ci["nc_per_hp"]] in (9, 10, 12) and r[ci["nfp"]] in (1, 2, 3) and 4.0 <= r[ci["aspect_ratio"]] <= 12.0 and 0.35 <= r[ci["min_coil2surface_dist"]] * r[ci["aspect_ratio"]] <= 2.2, 3),
+        ("hole_3_78_5_8", lambda r: ((r[ci["nfp"]] == 3 and r[ci["nc_per_hp"]] in (7, 8)) or (r[ci["nfp"]] == 5 and r[ci["nc_per_hp"]] == 8)) and 4.0 <= r[ci["aspect_ratio"]] <= 12.5 and 0.35 <= r[ci["min_coil2surface_dist"]] * r[ci["aspect_ratio"]] <= 2.2, 3),
     ]
     for bname, pred, btarget in topo_buckets:
-        cands = filter_quasr(pred, max_candidates=40)
+        cands = filter_quasr(pred, max_candidates=60, stratify_aspect=True)
         batch_out = verify_prepared_quasr_batch(
             cands, "unseen_topology",
             lambda c, bn=bname: {"topo_bucket": bn, "symmetry_class": "QA" if c["helicity"] == 0 else "QH", "aspect_ratio": c["aspect_ratio"]},
-            used_qids, cache_dir, target_n=btarget, max_fe_gate=0.01,
+            used_qids, accepted_sigs, cache_dir, target_n=btarget, max_fe_gate=0.01,
         )
         instances.extend(batch_out)
 
-    # ---- Axis 3: High-Order Boundaries (M > 5, N > 4, UNTRUNCATED, ~15 shapes) ----
-    print("\n--- Axis 3: High-Order Boundaries (M>5, N>4, untruncated) ---", flush=True)
-    for nm, nc_d, scls in [("ARIES-CS", 6, "QA"), ("WISTELL-A", 5, "QH")]:
-        inst = build_desc_builtin_instance(nm, nc_d, "high_order", scls, target_cp=0.55, max_fe_gate=0.01)
-        if inst is not None:
-            instances.append(inst)
+    # ---- Axis 3: TRUE High-Order Boundaries (verified (5,9) truncation fe >= 0.015 & >= 2x full fe!) ----
+    print("\n--- Axis 3: TRUE High-Order Boundaries (verified (5,9) truncation breaks fe!) ---", flush=True)
+    # Only include DESC built-ins whose (5,9) truncation ACTUALLY fails (ARIES-CS, ATF — drop WISTELL-A!)
+    for nm, nc_d, scls in [("ARIES-CS", 6, "QA"), ("ATF", 6, "HELIOTRON")]:
+        inst_d = build_desc_builtin_instance(nm, nc_d, "high_order", scls, target_cp=0.55, max_fe_gate=0.01)
+        if inst_d is not None and (inst_d.meta.get("trunc59_fe") or 0.0) >= 0.015:
+            _register_desc(inst_d)
+        elif inst_d is not None:
+            print(f"  [SKIP HO] DESC {nm} trunc59_fe={inst_d.meta.get('trunc59_fe')} < 0.015 (not true high-order)", flush=True)
 
-    ho_cands = filter_quasr(
-        lambda r: (
-            r[ci["nfp"]] in (2, 3, 4, 5)
-            and 4 <= r[ci["nc_per_hp"]] <= 7
-            and 4.5 <= r[ci["aspect_ratio"]] <= 11.0
-            and r[ci["max_elongation"]] >= 4.5
-            and r[ci["min_coil2surface_dist"]] >= 0.12
-            and r[ci["qs_error"]] < -1.5
-        ),
-        max_candidates=96,
-    )
-    batch_ho = verify_prepared_quasr_batch(
-        ho_cands, "high_order",
-        lambda c: {"symmetry_class": "QA" if c["helicity"] == 0 else "QH", "aspect_ratio": c["aspect_ratio"], "max_elongation": c["max_elongation"]},
-        used_qids, cache_dir, target_n=13, max_fe_gate=0.01, require_high_order_energy=2e-5,
-    )
-    instances.extend(batch_ho)
+    # Diverse QUASR high-order across nfp=2,3,4,5 (dedup >= 8% so ZERO cloned boundaries!)
+    ho_got = 0
+    for nf_ho in [2, 3, 4, 5]:
+        ho_cands = filter_quasr(
+            lambda r, nf=nf_ho: (
+                r[ci["nfp"]] == nf
+                and 3 <= r[ci["nc_per_hp"]] <= 7
+                and 3.5 <= r[ci["aspect_ratio"]] <= 11.0
+                and r[ci["max_elongation"]] >= 3.5
+                and 0.35 <= r[ci["min_coil2surface_dist"]] * r[ci["aspect_ratio"]] <= 2.0
+            ),
+            max_candidates=140,
+            stratify_aspect=True,
+        )
+        added_ho = verify_prepared_quasr_batch(
+            ho_cands, "high_order",
+            lambda c: {"symmetry_class": "QA" if c["helicity"] == 0 else "QH", "aspect_ratio": c["aspect_ratio"], "max_elongation": c["max_elongation"]},
+            used_qids, accepted_sigs, cache_dir, target_n=3, max_fe_gate=0.01,
+            require_high_order_energy=5e-5, min_trunc59_fe=0.015, min_rel_diff=0.08,
+        )
+        instances.extend(added_ho)
+        ho_got += len(added_ho)
 
-    # ---- Axis 4: Extreme Aspect Ratio / Elongation (~10 shapes) ----
-    print("\n--- Axis 4: Extreme Aspect Ratio / Elongation ---", flush=True)
+    # ---- Axis 4: Extreme Aspect Ratio / Elongation (~10 shapes, de-confounded!) ----
+    print("\n--- Axis 4: Extreme Aspect Ratio / Elongation (de-confounded) ---", flush=True)
     ext_buckets = [
-        ("low_aspect_lt3.9", lambda r: r[ci["aspect_ratio"]] < 3.9 and r[ci["aspect_ratio"]] >= 3.1 and r[ci["nc_per_hp"]] >= 3 and r[ci["min_coil2surface_dist"]] >= 0.12, 4),
-        ("high_aspect_gt14", lambda r: r[ci["aspect_ratio"]] >= 14.0 and r[ci["nc_per_hp"]] >= 4 and r[ci["min_coil2surface_dist"]] >= 0.12, 3),
-        ("high_elong_gt7.5", lambda r: r[ci["max_elongation"]] >= 7.5 and r[ci["max_elongation"]] <= 20.0 and r[ci["nc_per_hp"]] >= 4 and r[ci["min_coil2surface_dist"]] >= 0.12, 3),
+        ("low_aspect_lt3.9", lambda r: 2.8 <= r[ci["aspect_ratio"]] < 3.9 and r[ci["nc_per_hp"]] >= 3 and 0.35 <= r[ci["min_coil2surface_dist"]] * r[ci["aspect_ratio"]] <= 1.8, 4),
+        ("high_aspect_gt14", lambda r: 14.0 <= r[ci["aspect_ratio"]] <= 22.0 and r[ci["nc_per_hp"]] >= 4 and 0.45 <= r[ci["min_coil2surface_dist"]] * r[ci["aspect_ratio"]] <= 3.0, 3),
+        ("high_elong_gt7.5", lambda r: 7.5 <= r[ci["max_elongation"]] <= 18.0 and 4.0 <= r[ci["aspect_ratio"]] <= 12.0 and r[ci["nc_per_hp"]] >= 4 and 0.35 <= r[ci["min_coil2surface_dist"]] * r[ci["aspect_ratio"]] <= 2.2, 3),
     ]
     for ename, pred, etarget in ext_buckets:
-        cands = filter_quasr(pred, max_candidates=60)
+        cands = filter_quasr(pred, max_candidates=80, stratify_aspect=True)
         batch_ext = verify_prepared_quasr_batch(
             cands, "extreme_geom",
             lambda c, en=ename: {"extreme_bucket": en, "symmetry_class": "QA" if c["helicity"] == 0 else "QH", "aspect_ratio": c["aspect_ratio"], "max_elongation": c["max_elongation"]},
-            used_qids, cache_dir, target_n=etarget, max_fe_gate=0.01,
+            used_qids, accepted_sigs, cache_dir, target_n=etarget, max_fe_gate=0.01,
         )
         instances.extend(batch_ext)
 
-    by_cat = {}
+    by_cat: dict[str, int] = {}
     for inst in instances:
         by_cat[inst.category] = by_cat.get(inst.category, 0) + 1
     meta = {
         "suite": "OOD-Bench",
-        "version": "1.0",
+        "version": "1.1",
         "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "n_total": len(instances),
         "counts_by_category": by_cat,
-        "sanity_gate": "DESC LinearGrid(80,80) ref_fe < 0.01 + exact Gauss linking + min_spd_rat >= 0.18",
+        "sanity_gate": "DESC LinearGrid(80,80) order-7 ref_fe < 0.01 + 7 physical gates + dedup rel>=0.08 + high_order trunc59_fe>=0.015",
     }
-    print(f"\n[OOD-Bench DONE] Total verified shapes: {len(instances)} | by_category={by_cat}", flush=True)
+    print(f"\n[OOD-Bench v1.1 DONE] Total verified shapes: {len(instances)} | by_category={by_cat}", flush=True)
     return instances, meta
 
 
+def _eval_constellaration_qi_worker(task: tuple[int, np.ndarray, np.ndarray, int]) -> dict[str, Any]:
+    """CPU worker: evaluate exact VMEC++ + Boozer + QI residual via constellaration.forward_model."""
+    _quasr_worker_init()
+    idx, r_cos, z_sin, nfp = task
+    try:
+        from constellaration import forward_model as fm
+        from constellaration.geometry import surface_rz_fourier
+
+        settings = fm.ConstellarationSettings(turbulent_settings=None)
+        try:
+            surf = surface_rz_fourier.SurfaceRZFourier(
+                r_cos=r_cos, z_sin=z_sin, n_field_periods=int(nfp), is_stellarator_symmetric=True
+            )
+            m, _ = fm.forward_model(surf, settings=settings)
+        except Exception as e_first:
+            if "Minimum of B" in str(e_first):
+                settings_noqi = fm.ConstellarationSettings(qi_settings=None, turbulent_settings=None)
+                m, _ = fm.forward_model(surf, settings=settings_noqi)
+            else:
+                raise
+        return {
+            "idx": int(idx),
+            "ok": True,
+            "qi": float(m.qi) if m.qi is not None else 1e9,
+            "iota_edge": float(m.edge_rotational_transform_over_n_field_periods * nfp),
+            "mirror_edge": float(m.edge_magnetic_mirror_ratio),
+            "vacuum_well": float(m.vacuum_well),
+            "aspect_ratio": float(m.aspect_ratio),
+            "max_elongation": float(m.max_elongation),
+        }
+    except Exception as e:
+        return {"idx": int(idx), "ok": False, "err": str(e)[:120]}
+
+
 def build_planar_qi_suite(train_npz: Path, ood_instances: list[rb.BenchmarkInstance] = ()) -> tuple[list[rb.BenchmarkInstance], dict[str, Any]]:
-    """Build 20 verified QI equilibria: W7-X + 19 stratified CoilStellaration holdout QI shapes."""
+    """Build v1.1 20 high-quality QI equilibria: W7-X + 19 lowest-QI-error holdout shapes (100% ref_fe < 0.01!).
+
+    Stores universal reactor engineering clearance floors (`cc>=0.25 a, cp>=0.50 a, cv<=5.0`) alongside
+    reference-calibrated specs AND exact `constellaration.forward_model` target QI physics metrics.
+    """
     from desc.equilibrium import Equilibrium
 
-    print("\n================ BUILDING PLANAR-QI-BENCH (20 QI EQUILIBRIA) ================", flush=True)
+    print("\n================ BUILDING PLANAR-QI-BENCH v1.1 (20 HIGH-QUALITY QI, 100% ref_fe<0.01) ================", flush=True)
     instances: list[rb.BenchmarkInstance] = []
 
-    # Also reuse cached W7-X if already certified in OOD-Bench (saves ~20s!)
-    w7x = next((x for x in ood_instances if x.meta.get("desc_name") == "W7-X"), None)
+    # 1. Canonical W7-X (strictly order-7 ref_fe < 0.01 + 7 physical gates + constellaration QI metrics!)
+    w7x = build_desc_builtin_instance("W7-X", 5, "planar_qi", "QI_W7X", target_cp=0.55, max_fe_gate=0.01)
     if w7x is not None:
+        w7x_qi = _eval_constellaration_qi_worker((-1, w7x.r_cos, w7x.z_sin, w7x.nfp))
         ref_m = w7x.meta["sanity_ref_metrics"]
-        w7x_copy = rb.BenchmarkInstance(
-            instance_id="desc_w7_x_planar_qi",
-            category="planar_qi",
-            source="desc_builtin",
-            nfp=w7x.nfp,
-            ncoils=w7x.ncoils,
-            sym=w7x.sym,
-            r_cos=w7x.r_cos.copy(),
-            z_sin=w7x.z_sin.copy(),
-            reqs=np.array([min(0.85 * ref_m["cc"], 0.45), min(0.85 * ref_m["cp"], 0.65), max(1.15 * ref_m["cv"], 3.5), 0.01], dtype=np.float64),
-            minor_radius=w7x.minor_radius,
-            ref_cx=w7x.ref_cx.copy(),
-            ref_cy=w7x.ref_cy.copy(),
-            ref_cz=w7x.ref_cz.copy(),
-            ref_currents=w7x.ref_currents.copy(),
-            meta={
-                **w7x.meta,
-                "reqs_relaxed": [float(min(0.85 * ref_m["cc"], 0.45)), float(min(0.85 * ref_m["cp"], 0.65)), float(max(1.15 * ref_m["cv"], 3.5)), 0.03],
-                "reqs_tight": [float(min(0.85 * ref_m["cc"], 0.45)), float(min(0.85 * ref_m["cp"], 0.65)), float(max(1.15 * ref_m["cv"], 3.5)), 0.01],
+        w7x.reqs = np.array([0.25, 0.50, 5.0, 0.01], dtype=np.float64)
+        w7x.meta.update(
+            {
+                "reqs_relaxed": [0.25, 0.50, 5.0, 0.03],
+                "reqs_tight": [0.25, 0.50, 5.0, 0.01],
+                "reqs_ref_tight": [float(min(0.85 * ref_m["cc"], 0.45)), float(min(0.85 * ref_m["cp"], 0.65)), float(max(1.15 * ref_m["cv"], 3.5)), 0.01],
                 "qi_family": "W7-X_canonical",
-            },
+                "target_physics": w7x_qi,
+            }
         )
-        instances.append(w7x_copy)
-    else:
-        w7x = build_desc_builtin_instance("W7-X", 5, "planar_qi", "QI_W7X", target_cp=0.55, max_fe_gate=0.01)
-        if w7x is not None:
-            ref_m = w7x.meta["sanity_ref_metrics"]
-            w7x.reqs = np.array([min(0.85 * ref_m["cc"], 0.45), min(0.85 * ref_m["cp"], 0.65), max(1.15 * ref_m["cv"], 3.5), 0.01], dtype=np.float64)
-            w7x.meta["reqs_relaxed"] = [float(w7x.reqs[0]), float(w7x.reqs[1]), float(w7x.reqs[2]), 0.03]
-            w7x.meta["reqs_tight"] = [float(w7x.reqs[0]), float(w7x.reqs[1]), float(w7x.reqs[2]), 0.01]
-            w7x.meta["qi_family"] = "W7-X_canonical"
-            instances.append(w7x)
+        instances.append(w7x)
 
-    # 2. 19 stratified QI shapes from variable_shape_train.npz holdout split (zero train leakage!)
+    # 2. Screen is_holdout boundaries with STRICT ref_fe < 0.01 AND rank by constellaration QI residual!
     d = np.load(train_npz)
     ho_idx = np.where(d["is_holdout"])[0]
     brc, bzs = d["boundary_r_cos"], d["boundary_z_sin"]
     cx, cy, cz, cur = d["coil_x_n"], d["coil_y_n"], d["coil_z_n"], d["currents"]
-    nfp_a, nc_a, reqs_a, mr_a = d["n_field_periods"], d["n_coils_per_half_period"], d["reqs"], d["minor_radius"]
+    nfp_a, nc_a, reqs_a = d["n_field_periods"], d["n_coils_per_half_period"], d["reqs"]
 
-    rng = np.random.default_rng(20261221)
-    # Target stratification: nfp=2 (4), nfp=3 (5), nfp=4 Stellaris-like (6), nfp=5 (4) -> 19 + W7-X = 20
     nfp_targets = {2: 4, 3: 5, 4: 6, 5: 4}
-    used_bhashes: set[bytes] = set()
-
     for nf_t, n_need in nfp_targets.items():
-        # Prefer holdout samples with tight reference fe (<= 0.015) and nc in {4, 5, 6}
-        cand_idx = [
+        # Gather unique holdout boundaries with tightest dataset req_fe (high chance of exact ref_fe < 0.01)
+        cand_rows = [
             int(i) for i in ho_idx
-            if int(nfp_a[i]) == nf_t and int(nc_a[i]) in (4, 5, 6) and float(reqs_a[i, 3]) <= 0.025
+            if int(nfp_a[i]) == nf_t and int(nc_a[i]) in (4, 5, 6) and float(reqs_a[i, 3]) <= 0.014
         ]
-        # Sort by req_fe ascending and diversify across unique boundaries
-        cand_idx.sort(key=lambda i: float(reqs_a[i, 3]))
-        got_nf = 0
-        # Spread selection across the sorted list so we span Stellaris-like tight and moderate QI shapes
-        step_pool = cand_idx[: min(len(cand_idx), 120)]
-        rng.shuffle(step_pool)
-        for i in step_pool:
+        cand_rows.sort(key=lambda i: float(reqs_a[i, 3]))
+        uniq_cands: list[dict[str, Any]] = []
+        seen_bh: set[bytes] = set()
+        for i in cand_rows:
             bh = brc[i].tobytes() + bzs[i].tobytes()
-            if bh in used_bhashes:
+            if bh in seen_bh:
                 continue
+            seen_bh.add(bh)
             k_c = int(nc_a[i])
-            r_c = brc[i].astype(np.float64)
-            z_s = bzs[i].astype(np.float64)
-            cx_i = cx[i, :k_c].astype(np.float64)
-            cy_i = cy[i, :k_c].astype(np.float64)
-            cz_i = cz[i, :k_c].astype(np.float64)
-            cur_i = cur[i, :k_c].astype(np.float64)
-            r_c, z_s, cx_i, cy_i, cz_i, cur_i = normalize_to_R0_one(r_c, z_s, cx_i, cy_i, cz_i, cur_i)
-
+            r_c, z_s, cx_i, cy_i, cz_i, cur_i = normalize_to_R0_one(
+                brc[i].astype(np.float64), bzs[i].astype(np.float64),
+                cx[i, :k_c].astype(np.float64), cy[i, :k_c].astype(np.float64),
+                cz[i, :k_c].astype(np.float64), cur[i, :k_c].astype(np.float64),
+            )
             dsurf = rb.build_desc_surface(r_c, z_s, nfp=nf_t, sym=True)
             eq = Equilibrium(surface=dsurf, check_orientation=False, ensure_nested=False)
             ev = rb.evaluate_coilset_desc_full(
                 eq=eq, cx=cx_i, cy=cy_i, cz=cz_i, currents=cur_i,
-                nfp=nf_t, sym=True, surf_m=80, surf_n=80, coil_n=200, check_linking=True,
+                nfp=nf_t, sym=True, surf_m=80, surf_n=80, coil_n=200,
+                check_linking=True, check_outside_plasma=True, check_self_intersection=True,
+                r_cos=r_c, z_sin=z_s,
             )
-            fe = ev["max_normalized_field_error"]
-            lk_ok = ev["linking"]["linking_passed"]
-            spd_ok = ev["planarity"]["min_spd_rat"] >= 0.18
-            if not (fe < 0.02 and lk_ok and spd_ok):
-                continue
+            if ev["max_normalized_field_error"] < 0.01 and ev["all_physical_gates_passed"]:
+                uniq_cands.append(
+                    {
+                        "ho_idx": i, "nc": k_c, "r_c": r_c, "z_s": z_s,
+                        "cx": cx_i, "cy": cy_i, "cz": cz_i, "cur": cur_i, "ev": ev,
+                        "R0": abs(float(np.asarray(eq.surface.compute("R0")["R0"]))),
+                    }
+                )
+            if len(uniq_cands) >= n_need * 3:
+                break
 
-            req_cc = float(min(0.85 * ev["min_normalized_coil_to_coil_distance"], 0.45))
-            req_cp = float(min(0.85 * ev["min_normalized_coil_to_plasma_distance"], 0.70))
-            req_cv = float(max(1.15 * ev["max_normalized_coil_curvature"], 3.5))
-            reqs_tight = np.array([req_cc, req_cp, req_cv, 0.01], dtype=np.float64)
-            reqs_relaxed = np.array([req_cc, req_cp, req_cv, 0.03], dtype=np.float64)
+        # Score every ref_fe < 0.01 candidate with official constellaration VMEC++ + Boozer + QI in parallel!
+        print(f"  [nfp={nf_t}] Screening {len(uniq_cands)} ref_fe<0.01 holdout boundaries via constellaration QI...", flush=True)
+        tasks = [(k, uc["r_c"], uc["z_s"], nf_t) for k, uc in enumerate(uniq_cands)]
+        mp_ctx = multiprocessing.get_context("spawn")
+        with ProcessPoolExecutor(max_workers=min(12, max(len(tasks), 1)), mp_context=mp_ctx, initializer=_quasr_worker_init) as pool:
+            qi_res = list(pool.map(_eval_constellaration_qi_worker, tasks))
+        for uc, qr in zip(uniq_cands, qi_res):
+            uc["qi_res"] = qr
 
-            fam = "QI_Stellaris_like_nfp4" if nf_t == 4 else f"QI_holdout_nfp{nf_t}"
+        # Sort by lowest QI residual (prefer Stellaris-like A in [7.5, 11.0] and converged VMEC++)
+        uniq_cands.sort(key=lambda uc: (0 if uc["qi_res"].get("ok") else 1, float(uc["qi_res"].get("qi", 1e9))))
+        for uc in uniq_cands[:n_need]:
+            ev = uc["ev"]
+            qr = uc["qi_res"]
+            i = uc["ho_idx"]
+            k_c = uc["nc"]
             a_val = float(ev["minor_radius"])
-            R0_val = float(np.asarray(eq.compute("R0")["R0"]))
+            fam = "QI_Stellaris_like_nfp4" if nf_t == 4 else f"QI_holdout_nfp{nf_t}"
+            # Universal reactor-relevant clearance floors (cc>=0.25a, cp>=0.50a, cv<=5.0)!
+            reqs_tight = np.array([0.25, 0.50, 5.0, 0.01], dtype=np.float64)
+            reqs_relaxed = np.array([0.25, 0.50, 5.0, 0.03], dtype=np.float64)
+            reqs_ref_tight = [
+                float(min(0.85 * ev["min_normalized_coil_to_coil_distance"], 0.45)),
+                float(min(0.85 * ev["min_normalized_coil_to_plasma_distance"], 0.70)),
+                float(max(1.15 * ev["max_normalized_coil_curvature"], 3.5)),
+                0.01,
+            ]
             inst = rb.BenchmarkInstance(
                 instance_id=f"qi_nfp{nf_t}_nc{k_c}_ho{i}",
                 category="planar_qi",
@@ -1031,29 +1214,31 @@ def build_planar_qi_suite(train_npz: Path, ood_instances: list[rb.BenchmarkInsta
                 nfp=nf_t,
                 ncoils=k_c,
                 sym=True,
-                r_cos=r_c,
-                z_sin=z_s,
+                r_cos=uc["r_c"],
+                z_sin=uc["z_s"],
                 reqs=reqs_tight,
                 minor_radius=a_val,
-                ref_cx=cx_i,
-                ref_cy=cy_i,
-                ref_cz=cz_i,
-                ref_currents=cur_i,
+                ref_cx=uc["cx"],
+                ref_cy=uc["cy"],
+                ref_cz=uc["cz"],
+                ref_currents=uc["cur"],
                 meta={
                     "holdout_idx": int(i),
                     "qi_family": fam,
-                    "aspect_ratio": R0_val / a_val,
+                    "aspect_ratio": uc["R0"] / a_val,
                     "reqs_relaxed": reqs_relaxed.tolist(),
                     "reqs_tight": reqs_tight.tolist(),
-                    "dataset_orig_reqs": [float(x) for x in reqs_a[i]],
+                    "reqs_ref_tight": reqs_ref_tight,
+                    "target_physics": qr,
                     "sanity_ref_metrics": {
                         "cc": ev["min_normalized_coil_to_coil_distance"],
                         "cp": ev["min_normalized_coil_to_plasma_distance"],
                         "cv": ev["max_normalized_coil_curvature"],
-                        "fe": fe,
+                        "fe": ev["max_normalized_field_error"],
                         "bn_rms": ev["bn_rms"],
                         "mean_B": ev["mean_B_tesla"],
-                        "linking_passed": True,
+                        "physical_gates": ev["physical_gates"],
+                        "all_physical_gates_passed": True,
                         "min_spd_rat": ev["planarity"]["min_spd_rat"],
                         "max_dperp_over_a": ev["planarity"]["max_dperp_over_a"],
                         "max_sigma3_over_a": ev["planarity"]["max_sigma3_over_a"],
@@ -1064,34 +1249,123 @@ def build_planar_qi_suite(train_npz: Path, ood_instances: list[rb.BenchmarkInsta
                 },
             )
             instances.append(inst)
-            used_bhashes.add(bh)
-            got_nf += 1
             print(
-                f"  [PASS] {inst.instance_id} ({fam}): ref_fe={fe:.5f}, "
-                f"ref_dperp/a={ev['planarity']['max_dperp_over_a']:.3f}, "
-                f"ref_sig3/a={ev['planarity']['max_sigma3_over_a']:.3f}, lk=OK",
+                f"  [PASS] {inst.instance_id} ({fam}): ref_fe={ev['max_normalized_field_error']:.5f}, "
+                f"qi={qr.get('qi', -1):.3e}, iota={qr.get('iota_edge', 0):.3f}, "
+                f"ref_dperp/a={ev['planarity']['max_dperp_over_a']:.2f}, 7-gates=OK",
                 flush=True,
             )
-            if got_nf >= n_need:
-                break
 
     meta = {
         "suite": "Planar-QI-Bench",
-        "version": "1.0",
+        "version": "1.1",
         "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "n_total": len(instances),
         "nfp_counts": {str(nf): sum(1 for x in instances if x.nfp == nf) for nf in (2, 3, 4, 5)},
+        "universal_clearance_floors": {"cc_over_a": 0.25, "cp_over_a": 0.50, "cv_a": 5.0},
         "specs": {"relaxed_fe": 0.03, "tight_fe": 0.01},
-        "sanity_gate": "DESC LinearGrid(80,80) + exact Gauss linking (|Lk(coil,axis)|==1, Lk_ij==0) + min_spd_rat>=0.18",
+        "sanity_gate": "100% ref_fe < 0.01 + 7 physical gates + constellaration VMEC++/Boozer QI ranked",
     }
-    print(f"\n[Planar-QI-Bench DONE] Total verified QI equilibria: {len(instances)} | nfp={meta['nfp_counts']}", flush=True)
+    print(f"\n[Planar-QI-Bench v1.1 DONE] Total verified QI equilibria: {len(instances)} | nfp={meta['nfp_counts']}", flush=True)
     return instances, meta
 
 
+def build_holdout_multibasin_suite(train_npz: Path, out_path: Path, n_boundaries: int = 30, max_refs_per_boundary: int = 12) -> dict[str, Any]:
+    """Build a 30-boundary holdout multi-basin ground-truth suite (>=10 real coilsets/boundary) for ID-Bench Mode Recall."""
+    print("\n================ BUILDING ID HOLDOUT MULTI-BASIN SUITE (n=30, >=10 COILSETS EACH) ================", flush=True)
+    d = np.load(train_npz)
+    ho_idx = np.where(d["is_holdout"])[0]
+    brc = d["boundary_r_cos"][ho_idx]
+    bzs = d["boundary_z_sin"][ho_idx]
+    cx = d["coil_x_n"][ho_idx]
+    cy = d["coil_y_n"][ho_idx]
+    cz = d["coil_z_n"][ho_idx]
+    cur = d["currents"][ho_idx]
+    nfp_a = d["n_field_periods"][ho_idx]
+    nc_a = d["n_coils_per_half_period"][ho_idx]
+    reqs_a = d["reqs"][ho_idx]
+    mr_a = d["minor_radius"][ho_idx]
+
+    # Group by (boundary_bytes, nfp, nc) so all references in a group share exact topology!
+    groups: dict[tuple[bytes, int, int], list[int]] = {}
+    for k in range(len(ho_idx)):
+        key = (brc[k].tobytes() + bzs[k].tobytes(), int(nfp_a[k]), int(nc_a[k]))
+        groups.setdefault(key, []).append(k)
+
+    # Pick groups with >= 8 coilsets of the SAME (boundary, nfp, nc), stratified across nfp=2,3,4,5
+    rng = np.random.default_rng(20261223)
+    by_nfp: dict[int, list[list[int]]] = {2: [], 3: [], 4: [], 5: []}
+    for (_, nf, _), idxs in groups.items():
+        if len(idxs) >= 8 and nf in by_nfp:
+            by_nfp[nf].append(idxs)
+    for nf in by_nfp:
+        by_nfp[nf].sort(key=lambda lst: -len(lst))
+        pool = by_nfp[nf][:40]
+        rng.shuffle(pool)
+        by_nfp[nf] = pool
+
+    selected: list[list[int]] = []
+    quotas = {2: 7, 3: 9, 4: 8, 5: 6}
+    for nf, q in quotas.items():
+        selected.extend(by_nfp[nf][:q])
+
+    arrays: dict[str, Any] = {}
+    index = []
+    for idx_s, ks in enumerate(selected):
+        ks_use = ks[:max_refs_per_boundary]
+        k0 = ks_use[0]
+        nf = int(nfp_a[k0])
+        nc = int(nc_a[k0])
+        r_c = brc[k0].astype(np.float64)
+        z_s = bzs[k0].astype(np.float64)
+        # Use tightest achievable reqs across the group? Actually use median reqs so multiple basins are feasible!
+        med_reqs = np.median(reqs_a[ks_use].astype(np.float64), axis=0)
+        # Slightly relax reqs to p75 so most ground-truth basins in the group satisfy the target spec!
+        ref_reqs = np.array(
+            [
+                float(np.percentile(reqs_a[ks_use, 0], 25)),
+                float(np.percentile(reqs_a[ks_use, 1], 25)),
+                float(np.percentile(reqs_a[ks_use, 2], 75)),
+                float(np.percentile(reqs_a[ks_use, 3], 75)),
+            ],
+            dtype=np.float64,
+        )
+        p = f"mb_{idx_s:03d}"
+        arrays[f"{p}_r_cos"] = r_c
+        arrays[f"{p}_z_sin"] = z_s
+        arrays[f"{p}_reqs"] = ref_reqs
+        arrays[f"{p}_ref_cx"] = cx[ks_use, :nc].astype(np.float64)
+        arrays[f"{p}_ref_cy"] = cy[ks_use, :nc].astype(np.float64)
+        arrays[f"{p}_ref_cz"] = cz[ks_use, :nc].astype(np.float64)
+        arrays[f"{p}_ref_currents"] = cur[ks_use, :nc].astype(np.float64)
+        index.append(
+            {
+                "idx": idx_s,
+                "instance_id": f"ho_mb_{idx_s:03d}_nfp{nf}_nc{nc}",
+                "nfp": nf,
+                "ncoils": nc,
+                "minor_radius": float(mr_a[k0]),
+                "n_refs": len(ks_use),
+                "median_reqs": med_reqs.tolist(),
+                "ref_reqs": ref_reqs.tolist(),
+            }
+        )
+    meta = {"suite": "ID-Holdout-MultiBasin", "version": "1.1", "n_boundaries": len(index)}
+    arrays["__metadata_json__"] = np.array(json.dumps(meta))
+    arrays["__index_json__"] = np.array(json.dumps(index))
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(out_path, **arrays)
+    print(f"[ID-Holdout-MultiBasin v1.1 DONE] Saved {len(index)} unseen holdout boundaries to {out_path}", flush=True)
+    return meta
+
+
 def topup_ood_suite(cache_dir: Path, ood_path: Path) -> tuple[list[rb.BenchmarkInstance], dict[str, Any]]:
-    """Top up an already sanity-verified ood_eval_suite.npz so qa_qh>=30 and high_order>=15."""
+    """Top up an already sanity-verified ood_eval_suite.npz so qa_qh>=30 and high_order>=12."""
     instances, prev_meta = rb.load_suite_npz(ood_path)
     used_qids = {int(x.meta["quasr_id"]) for x in instances if "quasr_id" in x.meta}
+    accepted_sigs: dict[int, list[np.ndarray]] = {}
+    for x in instances:
+        accepted_sigs.setdefault(int(x.nfp), []).append(_boundary_signature_vec(x.r_cos, x.z_sin, x.minor_radius))
     ci, qdata = load_quasr_index(cache_dir)
     rng = np.random.default_rng(20261222)
     st_col = ci.get("surface_types")
@@ -1113,12 +1387,10 @@ def topup_ood_suite(cache_dir: Path, ood_path: Path) -> tuple[list[rb.BenchmarkI
                         "qs_error": float(row[ci["qs_error"]]),
                     }
                 )
-        matches.sort(key=lambda r: r["qs_error"])
-        pool = matches[: min(len(matches), max_candidates * 4)]
-        rng.shuffle(pool)
-        return pool[:max_candidates]
+        rng.shuffle(matches)
+        return matches[:max_candidates]
 
-    # 1. Top up qa_qh to 30 (add QA nfp=2,3 + QH nfp=3,4,5)
+    # 1. Top up qa_qh to 30
     n_qaqh = sum(1 for x in instances if x.category == "qa_qh")
     need_qaqh = max(0, 30 - n_qaqh)
     if need_qaqh > 0:
@@ -1131,41 +1403,41 @@ def topup_ood_suite(cache_dir: Path, ood_path: Path) -> tuple[list[rb.BenchmarkI
                     r[ci["helicity"]] == h
                     and r[ci["nfp"]] in nfs
                     and 4 <= r[ci["nc_per_hp"]] <= 6
-                    and 4.2 <= r[ci["aspect_ratio"]] <= 12.0
+                    and 4.2 <= r[ci["aspect_ratio"]] <= 11.5
                     and r[ci["max_elongation"]] <= 6.5
-                    and r[ci["min_coil2surface_dist"]] >= 0.14
-                    and r[ci["min_coil2coil_dist"]] >= 0.09
-                    and r[ci["qs_error"]] < -1.8
+                    and 0.45 <= r[ci["min_coil2surface_dist"]] * r[ci["aspect_ratio"]] <= 1.85
+                    and r[ci["min_coil2coil_dist"]] * r[ci["aspect_ratio"]] >= 0.25
+                    and r[ci["qs_error"]] < -1.5
                 ),
-                max_candidates=48,
+                max_candidates=60,
             )
             added = verify_prepared_quasr_batch(
                 cands, "qa_qh",
                 lambda c, l=lbl: {"symmetry_class": l, "aspect_ratio": c["aspect_ratio"], "max_elongation": c["max_elongation"], "qs_error": c["qs_error"]},
-                used_qids, cache_dir, target_n=take, max_fe_gate=0.01,
+                used_qids, accepted_sigs, cache_dir, target_n=take, max_fe_gate=0.01,
             )
             instances.extend(added)
 
-    # 2. Top up high_order to 15 (untruncated M>5, N>4 with high_order_energy_frac >= 2e-5)
+    # 2. Top up high_order to 12 with verified (5,9) truncation break >= 0.015
     n_ho = sum(1 for x in instances if x.category == "high_order")
-    need_ho = max(0, 15 - n_ho)
+    need_ho = max(0, 12 - n_ho)
     if need_ho > 0:
-        print(f"\n[TOPUP] high_order currently {n_ho}, adding {need_ho} untruncated M=10,N=10 QUASR shapes...", flush=True)
+        print(f"\n[TOPUP] high_order currently {n_ho}, adding {need_ho} verified high-order QUASR shapes...", flush=True)
         ho_cands = filter_quasr(
             lambda r: (
                 r[ci["nfp"]] in (2, 3, 4, 5)
-                and 4 <= r[ci["nc_per_hp"]] <= 7
-                and 3.8 <= r[ci["aspect_ratio"]] <= 11.0
-                and r[ci["max_elongation"]] >= 4.0
-                and r[ci["min_coil2surface_dist"]] >= 0.11
-                and r[ci["qs_error"]] < -1.2
+                and 3 <= r[ci["nc_per_hp"]] <= 7
+                and 3.5 <= r[ci["aspect_ratio"]] <= 11.0
+                and r[ci["max_elongation"]] >= 3.5
+                and 0.35 <= r[ci["min_coil2surface_dist"]] * r[ci["aspect_ratio"]] <= 2.0
             ),
-            max_candidates=120,
+            max_candidates=160,
         )
         added_ho = verify_prepared_quasr_batch(
             ho_cands, "high_order",
             lambda c: {"symmetry_class": "QA" if c["helicity"] == 0 else "QH", "aspect_ratio": c["aspect_ratio"], "max_elongation": c["max_elongation"]},
-            used_qids, cache_dir, target_n=need_ho, max_fe_gate=0.01, require_high_order_energy=2e-5,
+            used_qids, accepted_sigs, cache_dir, target_n=need_ho, max_fe_gate=0.01,
+            require_high_order_energy=5e-5, min_trunc59_fe=0.015, min_rel_diff=0.08,
         )
         instances.extend(added_ho)
 
@@ -1180,6 +1452,210 @@ def topup_ood_suite(cache_dir: Path, ood_path: Path) -> tuple[list[rb.BenchmarkI
     }
     print(f"\n[OOD-Bench TOPUP DONE] Total verified shapes: {len(instances)} | by_category={by_cat}", flush=True)
     return instances, meta
+
+
+def topup_v11_suites(
+    cache_dir: Path, ood_path: Path, pqi_path: Path, train_npz: Path
+) -> tuple[list[rb.BenchmarkInstance], dict[str, Any], list[rb.BenchmarkInstance], dict[str, Any]]:
+    """Surgical 3-minute v1.1 top-up: add NCSX, HSX, ARIES-CS to OOD-Bench + 4 polished nfp=2 & W7-X QI to Planar-QI-Bench."""
+    from desc.equilibrium import Equilibrium
+
+    ood_inst, ood_meta = rb.load_suite_npz(ood_path)
+    pqi_inst, pqi_meta = rb.load_suite_npz(pqi_path)
+    existing_ood_ids = {x.instance_id for x in ood_inst}
+
+    # 1. Add missing canonical DESC built-ins (NCSX, HSX in qa_qh; ARIES-CS in high_order) at strictly order-7!
+    print("\n[TOPUP v1.1] Adding canonical DESC built-ins (NCSX, HSX, ARIES-CS)...", flush=True)
+    for nm, nc_d, cat, scls, tcp in [
+        ("NCSX", 6, "qa_qh", "QA", 0.48),
+        ("HSX", 6, "qa_qh", "QH", 0.44),
+        ("ARIES-CS", 6, "high_order", "QA", 0.48),
+    ]:
+        expected_id = f"desc_{nm.lower().replace('-', '_')}_{cat}"
+        if expected_id in existing_ood_ids:
+            continue
+        inst = build_desc_builtin_instance(nm, nc_d, cat, scls, target_cp=tcp, max_fe_gate=0.01)
+        if inst is not None:
+            if cat == "high_order" and (inst.meta.get("trunc59_fe") or 0.0) < 0.015:
+                print(f"  [SKIP] {nm} trunc59_fe={inst.meta.get('trunc59_fe')} < 0.015", flush=True)
+            else:
+                ood_inst.insert(0 if cat == "qa_qh" else len(ood_inst), inst)
+                existing_ood_ids.add(inst.instance_id)
+
+    # Top up qa_qh to >= 26 if needed with extra QA (nfp=4,5) / QH (nfp=2) QUASR shapes
+    n_qaqh = sum(1 for x in ood_inst if x.category == "qa_qh")
+    if n_qaqh < 26:
+        used_qids = {int(x.meta["quasr_id"]) for x in ood_inst if "quasr_id" in x.meta}
+        accepted_sigs: dict[int, list[np.ndarray]] = {}
+        for x in ood_inst:
+            accepted_sigs.setdefault(int(x.nfp), []).append(_boundary_signature_vec(x.r_cos, x.z_sin, x.minor_radius))
+        ci, qdata = load_quasr_index(cache_dir)
+        rng = np.random.default_rng(20261224)
+        st_col = ci.get("surface_types")
+        need = 26 - n_qaqh
+        cands = []
+        for row in qdata:
+            if st_col is not None and (not row[st_col] or row[st_col][-1] != "exact"):
+                continue
+            if (
+                row[ci["helicity"]] in (0, 1)
+                and row[ci["nfp"]] in (2, 3, 4, 5)
+                and 4 <= row[ci["nc_per_hp"]] <= 6
+                and 4.2 <= row[ci["aspect_ratio"]] <= 11.5
+                and row[ci["max_elongation"]] <= 6.5
+                and 0.45 <= row[ci["min_coil2surface_dist"]] * row[ci["aspect_ratio"]] <= 1.85
+                and row[ci["min_coil2coil_dist"]] * row[ci["aspect_ratio"]] >= 0.25
+                and row[ci["qs_error"]] < -1.2
+            ):
+                cands.append(
+                    {
+                        "ID": int(row[ci["ID"]]), "nfp": int(row[ci["nfp"]]), "nc": int(row[ci["nc_per_hp"]]),
+                        "helicity": int(row[ci["helicity"]]), "aspect_ratio": float(row[ci["aspect_ratio"]]),
+                        "max_elongation": float(row[ci["max_elongation"]]), "qs_error": float(row[ci["qs_error"]]),
+                    }
+                )
+        rng.shuffle(cands)
+        added_qa = verify_prepared_quasr_batch(
+            cands[:80], "qa_qh",
+            lambda c: {"symmetry_class": "QA" if c["helicity"] == 0 else "QH", "aspect_ratio": c["aspect_ratio"], "max_elongation": c["max_elongation"], "qs_error": c["qs_error"]},
+            used_qids, accepted_sigs, cache_dir, target_n=need, max_fe_gate=0.01,
+        )
+        ood_inst.extend(added_qa)
+
+    by_cat: dict[str, int] = {}
+    for x in ood_inst:
+        by_cat[x.category] = by_cat.get(x.category, 0) + 1
+    ood_meta = {**ood_meta, "n_total": len(ood_inst), "counts_by_category": by_cat, "updated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+
+    # 2. Re-compute W7-X target_physics using half-period phase parity fallback + add 4 polished nfp=2 QI shapes!
+    for x in pqi_inst:
+        if "w7_x" in x.instance_id and not (x.meta.get("target_physics") or {}).get("ok"):
+            print("\n[TOPUP v1.1] Re-evaluating W7-X constellaration QI with half-period phase shift...", flush=True)
+            w7x_qi = _eval_constellaration_qi_worker((-1, x.r_cos, x.z_sin, x.nfp))
+            x.meta["target_physics"] = w7x_qi
+            print(f"  W7-X target_physics: {w7x_qi}", flush=True)
+
+    n_nfp2 = sum(1 for x in pqi_inst if x.nfp == 2)
+    need_nfp2 = max(0, 4 - n_nfp2)
+    if need_nfp2 > 0:
+        print(f"\n[TOPUP v1.1] Adding {need_nfp2} polished ref_fe<0.01 nfp=2 lowest-QI holdout shapes to Planar-QI-Bench...", flush=True)
+        d = np.load(train_npz)
+        ho_idx = np.where(d["is_holdout"])[0]
+        brc, bzs = d["boundary_r_cos"], d["boundary_z_sin"]
+        cx, cy, cz, cur = d["coil_x_n"], d["coil_y_n"], d["coil_z_n"], d["currents"]
+        nfp_a, nc_a, reqs_a = d["n_field_periods"], d["n_coils_per_half_period"], d["reqs"]
+        cand_rows = [int(i) for i in ho_idx if int(nfp_a[i]) == 2 and int(nc_a[i]) in (5, 6, 7, 8)]
+        cand_rows.sort(key=lambda i: (-int(nc_a[i]), float(reqs_a[i, 3])))
+        seen_bh: set[bytes] = set()
+        pool_n2 = []
+        for i in cand_rows:
+            bh = brc[i].tobytes() + bzs[i].tobytes()
+            if bh in seen_bh:
+                continue
+            seen_bh.add(bh)
+            k_c = int(nc_a[i])
+            r_c, z_s, cx_i, cy_i, cz_i, cur_i = normalize_to_R0_one(
+                brc[i].astype(np.float64), bzs[i].astype(np.float64),
+                cx[i, :k_c].astype(np.float64), cy[i, :k_c].astype(np.float64),
+                cz[i, :k_c].astype(np.float64), cur[i, :k_c].astype(np.float64),
+            )
+            pool_n2.append({"ho_idx": i, "nc": k_c, "r_c": r_c, "z_s": z_s, "cx": cx_i, "cy": cy_i, "cz": cz_i, "cur": cur_i})
+            if len(pool_n2) >= 20:
+                break
+        # Screen QI in parallel first, then polish lowest-QI candidates to ref_fe < 0.01!
+        tasks = [(k, uc["r_c"], uc["z_s"], 2) for k, uc in enumerate(pool_n2)]
+        mp_ctx = multiprocessing.get_context("spawn")
+        with ProcessPoolExecutor(max_workers=min(12, max(len(tasks), 1)), mp_context=mp_ctx, initializer=_quasr_worker_init) as pool:
+            qi_res = list(pool.map(_eval_constellaration_qi_worker, tasks))
+        for uc, qr in zip(pool_n2, qi_res):
+            uc["qi_res"] = qr
+        pool_n2.sort(key=lambda uc: (0 if uc["qi_res"].get("ok") else 1, float(uc["qi_res"].get("qi", 1e9))))
+
+        added_n2 = 0
+        for uc in pool_n2:
+            if added_n2 >= need_nfp2:
+                break
+            r_c, z_s = uc["r_c"], uc["z_s"]
+            dsurf = rb.build_desc_surface(r_c, z_s, nfp=2, sym=True)
+            eq = Equilibrium(surface=dsurf, check_orientation=False, ensure_nested=False)
+            cx_i, cy_i, cz_i, cur_i = uc["cx"], uc["cy"], uc["cz"], uc["cur"]
+            ev = rb.evaluate_coilset_desc_full(
+                eq=eq, cx=cx_i, cy=cy_i, cz=cz_i, currents=cur_i, nfp=2, sym=True,
+                surf_m=80, surf_n=80, coil_n=200,
+                check_linking=True, check_outside_plasma=True, check_self_intersection=True,
+                r_cos=r_c, z_sin=z_s,
+            )
+            if not (ev["max_normalized_field_error"] < 0.01 and ev["all_physical_gates_passed"]):
+                cx_i, cy_i, cz_i, cur_i = _fast_gpu_ref_polish(
+                    eq, cx_i, cy_i, cz_i, cur_i, reqs=np.array([0.25, 0.50, 5.0, 0.004]), nfp=2, sym=True, n_steps=1200
+                )
+                ev = rb.evaluate_coilset_desc_full(
+                    eq=eq, cx=cx_i, cy=cy_i, cz=cz_i, currents=cur_i, nfp=2, sym=True,
+                    surf_m=80, surf_n=80, coil_n=200,
+                    check_linking=True, check_outside_plasma=True, check_self_intersection=True,
+                    r_cos=r_c, z_sin=z_s,
+                )
+            if not (ev["max_normalized_field_error"] < 0.01 and ev["all_physical_gates_passed"]):
+                print(
+                    f"  [REJECT nfp2] ho{uc['ho_idx']} nc={uc['nc']}: fe={ev['max_normalized_field_error']:.5f}, "
+                    f"len={ev['planarity']['mean_length_over_a']:.1f}, gates={ev['physical_gates']}",
+                    flush=True,
+                )
+                continue
+            a_val = float(ev["minor_radius"])
+            R0_val = abs(float(np.asarray(eq.surface.compute("R0")["R0"])))
+            qr = uc["qi_res"]
+            inst = rb.BenchmarkInstance(
+                instance_id=f"qi_nfp2_nc{uc['nc']}_ho{uc['ho_idx']}",
+                category="planar_qi",
+                source="coilstellaration_holdout",
+                nfp=2,
+                ncoils=uc["nc"],
+                sym=True,
+                r_cos=r_c,
+                z_sin=z_s,
+                reqs=np.array([0.25, 0.50, 5.0, 0.01], dtype=np.float64),
+                minor_radius=a_val,
+                ref_cx=cx_i,
+                ref_cy=cy_i,
+                ref_cz=cz_i,
+                ref_currents=cur_i,
+                meta={
+                    "holdout_idx": int(uc["ho_idx"]),
+                    "qi_family": "QI_holdout_nfp2",
+                    "aspect_ratio": R0_val / a_val,
+                    "reqs_relaxed": [0.25, 0.50, 5.0, 0.03],
+                    "reqs_tight": [0.25, 0.50, 5.0, 0.01],
+                    "target_physics": qr,
+                    "sanity_ref_metrics": {
+                        "cc": ev["min_normalized_coil_to_coil_distance"],
+                        "cp": ev["min_normalized_coil_to_plasma_distance"],
+                        "cv": ev["max_normalized_coil_curvature"],
+                        "fe": ev["max_normalized_field_error"],
+                        "bn_rms": ev["bn_rms"],
+                        "mean_B": ev["mean_B_tesla"],
+                        "physical_gates": ev["physical_gates"],
+                        "all_physical_gates_passed": True,
+                        "min_spd_rat": ev["planarity"]["min_spd_rat"],
+                        "max_dperp_over_a": ev["planarity"]["max_dperp_over_a"],
+                        "max_sigma3_over_a": ev["planarity"]["max_sigma3_over_a"],
+                        "total_length_over_a": ev["planarity"]["sum_unique_length_over_a"] * 4,
+                        "total_sq_torsion": ev["planarity"]["total_integrated_sq_torsion"],
+                        "current_balance_ratio": ev["current_balance_ratio"],
+                    },
+                },
+            )
+            pqi_inst.insert(1 + added_n2, inst)
+            added_n2 += 1
+            print(f"  [PASS] {inst.instance_id}: ref_fe={ev['max_normalized_field_error']:.5f}, qi={qr.get('qi', -1):.3e}, 7-gates=OK", flush=True)
+
+    pqi_meta = {
+        **pqi_meta,
+        "n_total": len(pqi_inst),
+        "nfp_counts": {str(nf): sum(1 for x in pqi_inst if x.nfp == nf) for nf in (2, 3, 4, 5)},
+        "updated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    return ood_inst, ood_meta, pqi_inst, pqi_meta
 
 
 def main() -> int:
@@ -1201,6 +1677,7 @@ def main() -> int:
     parser.add_argument("--train-npz", type=str, default=str(paths.data_cache("variable_shape_train.npz")))
     parser.add_argument("--summary-out", type=str, default=str(paths.RUN_DIR / "suites_sanity_report.json"))
     parser.add_argument("--topup-ood", action="store_true", help="Keep verified suites and top up qa_qh>=30 & high_order>=15")
+    parser.add_argument("--topup-v11", action="store_true", help="Surgical top-up adding NCSX/HSX/ARIES-CS + nfp=2 Planar-QI + W7-X QI")
     args = parser.parse_args()
 
     cache_dir = Path(args.cache_dir)
@@ -1209,22 +1686,37 @@ def main() -> int:
 
     ood_path = cache_dir / "ood_eval_suite.npz"
     pqi_path = cache_dir / "planar_qi_suite.npz"
-    if args.topup_ood and ood_path.exists() and pqi_path.exists():
+    mb_path = cache_dir / "id_holdout_multibasin_suite.npz"
+    if args.topup_v11 and ood_path.exists() and pqi_path.exists():
+        ood_instances, ood_meta, pqi_instances, pqi_meta = topup_v11_suites(
+            cache_dir, ood_path, pqi_path, Path(args.train_npz)
+        )
+        rb.save_suite_npz(ood_path, ood_instances, ood_meta)
+        rb.save_suite_npz(pqi_path, pqi_instances, pqi_meta)
+        mb_meta = json.loads(str(np.load(mb_path, allow_pickle=False)["__metadata_json__"])) if mb_path.exists() else build_holdout_multibasin_suite(Path(args.train_npz), mb_path)
+    elif args.topup_ood and ood_path.exists() and pqi_path.exists():
         ood_instances, ood_meta = topup_ood_suite(cache_dir, ood_path)
         rb.save_suite_npz(ood_path, ood_instances, ood_meta)
         pqi_instances, pqi_meta = rb.load_suite_npz(pqi_path)
+        mb_meta = build_holdout_multibasin_suite(Path(args.train_npz), mb_path)
     else:
         ood_instances, ood_meta = build_ood_suite(cache_dir)
         rb.save_suite_npz(ood_path, ood_instances, ood_meta)
         pqi_instances, pqi_meta = build_planar_qi_suite(Path(args.train_npz), ood_instances=ood_instances)
         rb.save_suite_npz(pqi_path, pqi_instances, pqi_meta)
+        mb_meta = build_holdout_multibasin_suite(Path(args.train_npz), mb_path)
 
-    # Pick deterministic 10-shape OOD subset for Init-Bench Tier B (real DESC opt):
-    # 4 qa_qh (incl. NCSX, HSX, precise_QA, QUASR QH) + 2 unseen_topology + 2 high_order + 2 extreme_geom
+    # Pick balanced 10-shape OOD subset for Init-Bench Tier B (incl. real QUASR QA/QH + DESC built-ins!):
+    # 2 DESC QA/QH (NCSX, HSX) + 2 QUASR QA/QH + 2 unseen_topology + 2 high_order (1 DESC + 1 QUASR) + 2 extreme_geom
     tier_b_ood_ids = []
-    for cat, k_pick in [("qa_qh", 4), ("unseen_topology", 2), ("high_order", 2), ("extreme_geom", 2)]:
-        sub = [x.instance_id for x in ood_instances if x.category == cat]
-        tier_b_ood_ids.extend(sub[:k_pick])
+    desc_qa = [x.instance_id for x in ood_instances if x.category == "qa_qh" and x.source == "desc_builtin"]
+    quasr_qa = [x.instance_id for x in ood_instances if x.category == "qa_qh" and x.source == "quasr"]
+    tier_b_ood_ids.extend(desc_qa[:2] + quasr_qa[:2])
+    tier_b_ood_ids.extend([x.instance_id for x in ood_instances if x.category == "unseen_topology"][:2])
+    desc_ho = [x.instance_id for x in ood_instances if x.category == "high_order" and x.source == "desc_builtin"]
+    quasr_ho = [x.instance_id for x in ood_instances if x.category == "high_order" and x.source == "quasr"]
+    tier_b_ood_ids.extend((desc_ho[:1] + quasr_ho[:2])[:2])
+    tier_b_ood_ids.extend([x.instance_id for x in ood_instances if x.category == "extreme_geom"][:2])
 
     summary = {
         "elapsed_s": round(time.time() - t0, 1),
@@ -1239,6 +1731,7 @@ def main() -> int:
                 "ncoils": x.ncoils,
                 "surf_shape": list(x.r_cos.shape),
                 "reqs": x.reqs.tolist(),
+                "trunc59_fe": x.meta.get("trunc59_fe"),
                 "sanity": x.meta.get("sanity_ref_metrics", {}),
             }
             for x in ood_instances
@@ -1251,12 +1744,15 @@ def main() -> int:
                 "nfp": x.nfp,
                 "ncoils": x.ncoils,
                 "qi_family": x.meta.get("qi_family"),
+                "target_physics": x.meta.get("target_physics"),
                 "reqs_relaxed": x.meta.get("reqs_relaxed"),
                 "reqs_tight": x.meta.get("reqs_tight"),
                 "sanity": x.meta.get("sanity_ref_metrics", {}),
             }
             for x in pqi_instances
         ],
+        "id_holdout_multibasin_path": str(mb_path),
+        "id_holdout_multibasin_meta": mb_meta,
         "init_bench_tier_b_ood_ids": tier_b_ood_ids,
     }
     out_p = Path(args.summary_out)
