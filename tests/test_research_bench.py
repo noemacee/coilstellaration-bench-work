@@ -204,5 +204,109 @@ class TestGaugeInvariantChamferAndPassAtK(unittest.TestCase):
             self.assertEqual(loaded[0].nfp, 4)
 
 
+@unittest.skipUnless(HAS_NUMPY, "numpy not installed in bare system python3")
+class TestV11PhysicalGatesAndModeRecall(unittest.TestCase):
+    def test_interior_axis_stays_inside_deep_crescent(self) -> None:
+        # Strongly concave bean/crescent torus: R = 1.0 + 0.14*cos(th) + 0.12*cos(2*th), Z = 0.28*sin(th) - 0.06*sin(2*th)
+        # At th=0: R=1.26, at th=pi: R=0.98 (left of m=0 at 1.0? wait: at th=pi/2, R=0.88, Z=0.28 -> concave at R=1.0?
+        # Use negative cos(2*th) so at th=0,pi: R = 1.0 +- 0.12 - 0.14 -> at th=pi: R=0.74, th=0: R=0.98!
+        # Wait: at th=0 -> R=0.98, th=pi -> R=0.74, th=pi/2 -> R=1.14, Z=0.28 -> m=0 at (1.00, 0) is STRICTLY OUTSIDE!
+        r_cos = np.zeros((3, 3), dtype=np.float64)
+        z_sin = np.zeros((3, 3), dtype=np.float64)
+        r_cos[0, 1] = 1.00
+        r_cos[1, 1] = 0.12
+        r_cos[2, 1] = -0.14
+        z_sin[1, 1] = 0.28
+        # Verify m=0 curve (R=1.00, Z=0.0) is indeed OUTSIDE this crescent at phi=0!
+        Rb, Zb = rb._eval_rz_at_phis(r_cos, z_sin, nfp=3, phis=np.array([0.0]), n_th=128)
+        wn_m0 = abs(float(rb._winding_number_2d(Rb[0], Zb[0], 1.00, 0.0)))
+        self.assertLess(wn_m0, 0.1, f"Test fixture m=0 should lie outside concave crescent, got wn={wn_m0}")
+
+        # Guaranteed interior axis MUST lie strictly inside on every toroidal slice!
+        ax = rb.extract_interior_axis_xyz(r_cos, z_sin, nfp=3, sym=True, n_pts_per_fp=16)
+        self.assertEqual(ax.shape, (48, 3))
+        phis = np.arctan2(ax[:16, 1], ax[:16, 0])
+        R_ax = np.hypot(ax[:16, 0], ax[:16, 1])
+        Z_ax = ax[:16, 2]
+        Rb_s, Zb_s = rb._eval_rz_at_phis(r_cos, z_sin, nfp=3, phis=phis, n_th=128)
+        wns = np.abs(rb._winding_number_2d(Rb_s, Zb_s, R_ax, Z_ax))
+        self.assertTrue(np.all(wns > 0.9), f"Interior axis poked outside crescent! min wn={wns.min()}")
+
+    def test_coils_outside_plasma_catches_shrunken_interior_coil(self) -> None:
+        # Simple axisymmetric torus R0=1.0, a=0.25
+        r_cos = np.zeros((2, 3), dtype=np.float64)
+        z_sin = np.zeros((2, 3), dtype=np.float64)
+        r_cos[0, 1] = 1.0
+        r_cos[1, 1] = 0.25
+        z_sin[1, 1] = 0.25
+        axis = rb.extract_interior_axis_xyz(r_cos, z_sin, nfp=2, sym=True, n_pts_per_fp=32)
+
+        # Valid outer modular coil (radius 0.45 > a=0.25)
+        c_outer = _circle_loop([1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], radius=0.45, n_pts=64)
+        g_out = rb.check_coils_outside_plasma(c_outer[None], r_cos, z_sin, nfp=2, sym=True)
+        self.assertTrue(g_out["coils_outside_plasma"])
+        self.assertAlmostEqual(abs(rb.gauss_linking_number(c_outer, axis)), 1.0, places=8)
+
+        # Shrunken interior coil (radius 0.08 < a=0.25): STILL links axis |Lk|==1 and has d_cp=0.17,
+        # but sits completely INSIDE the plasma! Must be caught!
+        c_inner = _circle_loop([1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], radius=0.08, n_pts=64)
+        self.assertAlmostEqual(abs(rb.gauss_linking_number(c_inner, axis)), 1.0, places=8)
+        g_in = rb.check_coils_outside_plasma(c_inner[None], r_cos, z_sin, nfp=2, sym=True)
+        self.assertFalse(g_in["coils_outside_plasma"])
+        self.assertEqual(g_in["n_points_inside_plasma"], 64)
+
+    def test_coil_self_intersection_catches_figure8_and_pinch(self) -> None:
+        a = 0.20
+        # Clean circular coil -> PASS
+        c_ok = _circle_loop([1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], radius=0.40, n_pts=96)
+        res_ok = rb.check_coil_self_intersection(c_ok[None], minor_radius=a)
+        self.assertTrue(res_ok["no_self_intersection"], f"Clean circle failed self-intersection: {res_ok}")
+
+        # Figure-8 self-crossing loop -> FAIL (any_crossing=True)
+        t = np.linspace(0.0, 2.0 * math.pi, 96, endpoint=False)
+        c_fig8 = np.stack([1.0 + 0.35 * np.sin(t), np.zeros_like(t), 0.35 * np.sin(t) * np.cos(t)], axis=-1)
+        res_f8 = rb.check_coil_self_intersection(c_fig8[None], minor_radius=a)
+        self.assertFalse(res_f8["no_self_intersection"])
+        self.assertTrue(res_f8["any_crossing"])
+
+        # Pinched dumbbell (non-crossing, 0.004 m = 0.02 a neck gap < 0.04 a) -> FAIL (any_pinch=True)
+        # x = cos(t), z = sin(t)*(0.01 + 0.99*cos(t)^2) -> at t=pi/2 and 3pi/2, x=0 and z=+-0.002 m (gap 0.004m = 0.02 a)
+        c_pinch = np.stack(
+            [1.0 + 0.40 * np.cos(t), np.zeros_like(t), 0.40 * np.sin(t) * (0.005 + 0.995 * (np.cos(t) ** 2))],
+            axis=-1,
+        )
+        res_p = rb.check_coil_self_intersection(c_pinch[None], minor_radius=a, min_clearance_over_a=0.04)
+        self.assertFalse(res_p["no_self_intersection"])
+        self.assertTrue(res_p["any_pinch"])
+
+        # Long smooth non-crossing dumbbell (L/a ~ 50, neck gap 0.09 a > 0.04 a) must PASS (no L/N false positive!)
+        c_long_ok = np.stack(
+            [1.0 + 1.8 * np.cos(t), np.zeros_like(t), 1.8 * np.sin(t) * (0.005 + 0.995 * (np.cos(t) ** 2))],
+            axis=-1,
+        )
+        # Neck gap at t=pi/2, 3pi/2 is 2 * 1.8 * 0.005 = 0.018 m = 0.09 a (with a=0.20)
+        res_lok = rb.check_coil_self_intersection(c_long_ok[None], minor_radius=a, min_clearance_over_a=0.04)
+        self.assertTrue(res_lok["no_self_intersection"], f"Long non-crossing coil with 0.09a neck must pass: {res_lok}")
+
+    def test_mode_recall_precision_and_stratum_diversity(self) -> None:
+        a = 0.20
+        b1 = _circle_loop([1.0, 0.2, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], radius=0.35, n_pts=96)[None]
+        b2 = _circle_loop([1.0, 0.2, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], radius=0.55, n_pts=96)[None]
+        # 2 distinct ground-truth basins (radius 0.35 vs 0.55 -> Chamfer ~ 1.0 a)
+        refs = [[b1, b2]]
+        # Perfect mode-covering generator covers BOTH b1 and b2
+        gens_good = [[{"physically_valid_strict": True, "pts_unique": b1}, {"physically_valid_strict": True, "pts_unique": b2}]]
+        rp_good = rb.compute_mode_recall_precision(gens_good, refs, nfps=[2], minor_radii=[a])
+        self.assertLess(rp_good["recall_chamfer_over_a_mean"], 1e-2)
+        self.assertLess(rp_good["precision_chamfer_over_a_mean"], 1e-2)
+        self.assertAlmostEqual(rp_good["basin_coverage_unconditional"]["cov@0.25a"], 1.0)
+
+        # Mode-collapsed generator covers ONLY b1 -> coverage drops to 0.5 and Recall jumps!
+        gens_coll = [[{"physically_valid_strict": True, "pts_unique": b1}, {"physically_valid_strict": True, "pts_unique": b1}]]
+        rp_coll = rb.compute_mode_recall_precision(gens_coll, refs, nfps=[2], minor_radii=[a])
+        self.assertAlmostEqual(rp_coll["basin_coverage_unconditional"]["cov@0.25a"], 0.5)
+        self.assertGreater(rp_coll["recall_chamfer_over_a_mean"], 0.35)
+
+
 if __name__ == "__main__":
     unittest.main()
