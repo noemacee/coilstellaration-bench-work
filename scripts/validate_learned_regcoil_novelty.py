@@ -694,6 +694,13 @@ def _plot_poincare_on_ax(ax, plot_poinc: dict[str, Any], title: str, badge: str)
             ax.scatter(rj[ok], zj[ok], s=6.0, color=colors[j % len(colors)], alpha=0.88, linewidths=0.0, zorder=4)
 
     ax.scatter([plot_poinc["R_ax"]], [plot_poinc["Z_ax"]], marker="*", s=110, color="#D62728", edgecolor="black", linewidth=0.5, zorder=6, label="Vac. Axis")
+    # Expand top y-limit so the white metrics badge sits strictly above the plasma LCFS with zero overlap!
+    z_min, z_max = float(np.min(Zb)), float(np.max(Zb))
+    z_span = max(z_max - z_min, 1e-4)
+    r_min, r_max = float(np.min(Rb)), float(np.max(Rb))
+    r_pad = max(0.10 * (r_max - r_min), 0.015)
+    ax.set_xlim(r_min - r_pad, r_max + r_pad)
+    ax.set_ylim(z_min - 0.10 * z_span, z_max + 0.42 * z_span)
     ax.set_aspect("equal", adjustable="box")
     ax.set_xlabel("R [m]", fontsize=9)
     ax.set_ylabel("Z [m]", fontsize=9)
@@ -701,7 +708,8 @@ def _plot_poincare_on_ax(ax, plot_poinc: dict[str, Any], title: str, badge: str)
     ax.set_title(title, fontsize=10.5, fontweight="bold")
     ax.text(
         0.03, 0.97, badge, transform=ax.transAxes, ha="left", va="top", fontsize=8.0,
-        bbox=dict(boxstyle="round,pad=0.3", facecolor="white", edgecolor="#BBBBBB", alpha=0.92),
+        bbox=dict(boxstyle="round,pad=0.3", facecolor="white", edgecolor="#BBBBBB", alpha=0.95),
+        zorder=10,
     )
 
 
@@ -725,13 +733,15 @@ def render_all_figures(fig_dir: Path, fig1_data: list[dict], fig2_data: dict, fi
         ax3d = fig.add_subplot(2, 3, col + 1, projection="3d")
         fm_s = item["flow_summary"]
         rc_s = item["regcoil_summary"]
+        g_fm = fm_s.get("physical_gates") or {}
+        g_fm_str = f"{sum(bool(v) for v in g_fm.values())}/{len(g_fm)} gates" if g_fm else ("ALL gates" if fm_s.get("all_physical_gates_passed") else "GATE FAIL")
         _plot_3d_coilset_on_ax(
             ax3d, item["r_cos"], item["z_sin"], item["flow_coils"][0], item["flow_coils"][1], item["flow_coils"][2],
             nfp=item["nfp"], sym=True, elev=26, azim=35,
             title=f"{item['pretty_name']} (nfp={item['nfp']}, nc={item['ncoils']})",
             subtitle=(
                 f"{item['flow_tag']}: score={fm_s['score']:.3f} ({'PHYS' if fm_s['physically_valid_strict'] else 'FAIL'}), "
-                f"fe={fm_s['fe_max']:.4f}, 7/7 gates\n"
+                f"fe={fm_s['fe_max']:.4f}, {g_fm_str}\n"
                 f"REGCOIL+40LM: score={rc_s['score']:.3f} ({'PHYS' if rc_s['physically_valid_strict'] else 'FAIL'}), "
                 f"fe={rc_s['fe_max']:.4f}"
             ),
@@ -873,13 +883,15 @@ def render_all_figures(fig_dir: Path, fig1_data: list[dict], fig2_data: dict, fi
         )
 
         ax_f = fig.add_subplot(2, 3, row * 3 + 2, projection="3d")
+        g_pl = fl_s.get("physical_gates") or {}
+        g_pl_str = f"{sum(bool(v) for v in g_pl.values())}/{len(g_pl)} Gates" if g_pl else "Gates?"
         _plot_3d_coilset_on_ax(
             ax_f, item["r_cos"], item["z_sin"], item["flow_coils"][0], item["flow_coils"][1], item["flow_coils"][2],
             nfp=item["nfp"], sym=True, elev=26, azim=35,
             title=f"0.27 s Planarity-Steered Flow (w_planar=10)",
             subtitle=(
                 f"max d_perp = {fl_s['max_dperp_over_a']:.3f} a ({delta_pct:+.0f}% vs ref), sigma_3 = {fl_s['max_sigma3_over_a']:.3f} a\n"
-                f"fe = {fl_s['fe_max']:.4f}, 7/7 Physical Gates, {item['dt_ms']:.0f} ms (ZERO LM/DESC)"
+                f"fe = {fl_s['fe_max']:.4f}, {g_pl_str}, {item['dt_ms']:.0f} ms (ZERO LM/DESC)"
             ),
         )
 
