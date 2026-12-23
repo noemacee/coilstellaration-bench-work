@@ -153,11 +153,12 @@ def _resample_cross_section_ccw_outboard(
     R_ax: float,
     Z_ax: float,
     n_out: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    return_ds: bool = False,
+):
     """Resample a poloidal cross-section by uniform arclength starting at max-R outboard, CCW.
 
-    Makes per-coil local plasma slice features 100% invariant to boundary poloidal angle
-    parameterization differences between CoilStellaration (DESC) and QUASR (SIMSOPT)!
+    Makes per-coil local plasma slice & surface cloud features 100% invariant to boundary poloidal
+    angle parameterization differences (fixing the 17% reversed orientations and DESC/QUASR bunching!).
     """
     R = np.asarray(R_slice, dtype=np.float64)
     Z = np.asarray(Z_slice, dtype=np.float64)
@@ -173,7 +174,6 @@ def _resample_cross_section_ccw_outboard(
         dZ = dZ[::-1]
 
     # Start at outboard-most point near Z = Z_ax (breaks poloidal shift gauge)
-    # Use angle closest to 0 (outboard midplane) weighted by R - R_ax
     ang = np.arctan2(Z - Z_ax, R - R_ax)
     start_idx = int(np.argmin(np.abs(ang)))
     R = np.roll(R, -start_idx)
@@ -190,14 +190,21 @@ def _resample_cross_section_ccw_outboard(
     s = np.concatenate([[0.0], np.cumsum(seg)])
     tot = float(s[-1])
     if tot <= 1e-12:
-        return np.full(n_out, R[0]), np.full(n_out, Z[0]), np.zeros(n_out), np.zeros(n_out)
+        r_out = np.full(n_out, R[0])
+        z_out = np.full(n_out, Z[0])
+        dr_out = np.zeros(n_out)
+        dz_out = np.zeros(n_out)
+        if return_ds:
+            return r_out, z_out, dr_out, dz_out, 0.0
+        return r_out, z_out, dr_out, dz_out
     s_tgt = np.linspace(0.0, tot, n_out, endpoint=False)
-    return (
-        np.interp(s_tgt, s, Rc),
-        np.interp(s_tgt, s, Zc),
-        np.interp(s_tgt, s, dRc),
-        np.interp(s_tgt, s, dZc),
-    )
+    r_out = np.interp(s_tgt, s, Rc)
+    z_out = np.interp(s_tgt, s, Zc)
+    dr_out = np.interp(s_tgt, s, dRc)
+    dz_out = np.interp(s_tgt, s, dZc)
+    if return_ds:
+        return r_out, z_out, dr_out, dz_out, tot / float(n_out)
+    return r_out, z_out, dr_out, dz_out
 
 
 def extract_surface_cloud(
@@ -208,8 +215,15 @@ def extract_surface_cloud(
     n_th: int = N_TH_SURF,
     n_ze: int = N_ZE_SURF,
     minor_radius: float | None = None,
+    canonical_arclength: bool = True,
 ) -> dict[str, Any]:
-    """Extract resolution-agnostic 3D half-period surface cloud (256, 16) + exact geometry at R0=1."""
+    """Extract resolution-agnostic 3D half-period surface cloud (n_ze*n_th, 16) + exact area weights dA.
+
+    When `canonical_arclength=True` (default, AMP-Flow v3 bug-fix), each toroidal slice is resampled
+    by uniform poloidal arclength, strictly CCW in (R, Z), starting at the outboard midplane, so
+    `surf_feats`, `surf_nrm`, and `surf_da` are 100% invariant to poloidal orientation flips and
+    DESC-vs-QUASR angle bunching!
+    """
     r_cos = np.asarray(r_cos, dtype=np.float64)
     z_sin = np.asarray(z_sin, dtype=np.float64)
     R0, a_calc, max_elong = compute_minor_radius_from_rz(r_cos, z_sin, int(nfp))
@@ -223,29 +237,57 @@ def extract_surface_cloud(
     ax_fp = ax_xyz[:32]
     axis_rz_fp = np.stack([np.hypot(ax_fp[:, 0], ax_fp[:, 1]), ax_fp[:, 2]], axis=-1)  # (32, 2)
 
-    # Half-period midpoint toroidal angles & poloidal grid
-    ze_1d = (np.arange(n_ze, dtype=np.float64) + 0.5) * (math.pi / (float(nfp) * float(n_ze)))
-    th_1d = np.linspace(0.0, 2.0 * math.pi, n_th, endpoint=False, dtype=np.float64)
-    R, Z, dR_th, dR_ze, dZ_th, dZ_ze = eval_surface_rz_and_derivs(rc_n, zs_n, int(nfp), th_1d, ze_1d)
+    # Half-period midpoint toroidal angles
+    d_ze = math.pi / (float(nfp) * float(n_ze))
+    ze_1d = (np.arange(n_ze, dtype=np.float64) + 0.5) * d_ze
     R_ax, Z_ax = _interp_axis_rz(axis_rz_fp, int(nfp), ze_1d)  # (n_ze,)
 
-    # Check poloidal orientation so outward unit normal n_hat ALWAYS points strictly OUTWARD!
-    signed_area = 0.5 * float(np.mean(np.sum((R - R_ax[:, None]) * np.roll(Z - Z_ax[:, None], -1, axis=1)
-                                             - (Z - Z_ax[:, None]) * np.roll(R - R_ax[:, None], -1, axis=1), axis=1)))
-    # In cylindrical (e_R, e_phi, e_Z) right-handed basis:
-    # r_th = (dR_th, 0, dZ_th), r_ze = (dR_ze, R, dZ_ze)
-    # r_th x r_ze = (-R*dZ_th, dZ_th*dR_ze - dR_th*dZ_ze, R*dR_th)
-    # For a CCW circle R = R0 + a cos(th), Z = a sin(th): dR_th = -a sin(th), dZ_th = a cos(th)
-    # => r_th x r_ze = (-R*a*cos(th), 0, -R*a*sin(th)) which points INWARD!
-    # So outward normal is -(r_th x r_ze) when signed_area > 0, and +(r_th x r_ze) when signed_area < 0!
-    out_sign = -1.0 if signed_area >= 0.0 else 1.0
-    nR_raw = out_sign * (-R * dZ_th)
-    nphi_raw = out_sign * (dZ_th * dR_ze - dR_th * dZ_ze)
-    nZ_raw = out_sign * (R * dR_th)
-    jac = np.sqrt(nR_raw**2 + nphi_raw**2 + nZ_raw**2 + 1e-16)
-    nR = nR_raw / jac
-    nphi = nphi_raw / jac
-    nZ = nZ_raw / jac
+    if canonical_arclength:
+        # Evaluate dense 96-pt slice, then resample CCW uniform-arclength from outboard midplane!
+        th_dense = np.linspace(0.0, 2.0 * math.pi, max(96, 4 * n_th), endpoint=False, dtype=np.float64)
+        R_d, Z_d, _, dR_ze_d, _, dZ_ze_d = eval_surface_rz_and_derivs(rc_n, zs_n, int(nfp), th_dense, ze_1d)
+        R = np.zeros((n_ze, n_th), dtype=np.float64)
+        Z = np.zeros((n_ze, n_th), dtype=np.float64)
+        dR_ze = np.zeros((n_ze, n_th), dtype=np.float64)
+        dZ_ze = np.zeros((n_ze, n_th), dtype=np.float64)
+        ds_arr = np.zeros((n_ze, 1), dtype=np.float64)
+        for m in range(n_ze):
+            rm, zm, drm, dzm, dsm = _resample_cross_section_ccw_outboard(
+                R_d[m], Z_d[m], dR_ze_d[m], dZ_ze_d[m], float(R_ax[m]), float(Z_ax[m]), n_th, return_ds=True
+            )
+            R[m], Z[m], dR_ze[m], dZ_ze[m] = rm, zm, drm, dzm
+            ds_arr[m, 0] = max(dsm, 1e-8)
+        # Periodic spectral derivative w.r.t. arclength s (exact for smooth closed CCW cross-section!)
+        # r_s = (dR_s, 0, dZ_s) has |r_s| ~ 1; centered 4th-order periodic FD avoids Gibbs on corners
+        dR_s = (-np.roll(R, -2, axis=1) + 8.0 * np.roll(R, -1, axis=1) - 8.0 * np.roll(R, 1, axis=1) + np.roll(R, 2, axis=1)) / (12.0 * ds_arr)
+        dZ_s = (-np.roll(Z, -2, axis=1) + 8.0 * np.roll(Z, -1, axis=1) - 8.0 * np.roll(Z, 1, axis=1) + np.roll(Z, 2, axis=1)) / (12.0 * ds_arr)
+        # CCW in (R, Z): outward normal is -(r_s x r_ze) = (+R*dZ_s, dR_s*dZ_ze - dZ_s*dR_ze, -R*dR_s)
+        nR_raw = R * dZ_s
+        nphi_raw = dR_s * dZ_ze - dZ_s * dR_ze
+        nZ_raw = -R * dR_s
+        # Area element dA = |r_s x r_ze| * ds * d_ze; normalize jac_area by a_n for parameterization-invariant log-jac!
+        jac_s = np.sqrt(nR_raw**2 + nphi_raw**2 + nZ_raw**2 + 1e-16)
+        nR = nR_raw / jac_s
+        nphi = nphi_raw / jac_s
+        nZ = nZ_raw / jac_s
+        da = (jac_s * ds_arr * d_ze).reshape(-1)
+        # Scale-invariant surface metric feature: log(|r_s x r_ze| * perimeter / (2*pi*a_n))
+        jac_feat = jac_s * (ds_arr * float(n_th) / (2.0 * math.pi))
+    else:
+        th_1d = np.linspace(0.0, 2.0 * math.pi, n_th, endpoint=False, dtype=np.float64)
+        d_th = 2.0 * math.pi / float(n_th)
+        R, Z, dR_th, dR_ze, dZ_th, dZ_ze = eval_surface_rz_and_derivs(rc_n, zs_n, int(nfp), th_1d, ze_1d)
+        signed_area = 0.5 * float(np.mean(np.sum((R - R_ax[:, None]) * np.roll(Z - Z_ax[:, None], -1, axis=1)
+                                                 - (Z - Z_ax[:, None]) * np.roll(R - R_ax[:, None], -1, axis=1), axis=1)))
+        out_sign = -1.0 if signed_area >= 0.0 else 1.0
+        nR_raw = out_sign * (-R * dZ_th)
+        nphi_raw = out_sign * (dZ_th * dR_ze - dR_th * dZ_ze)
+        nZ_raw = out_sign * (R * dR_th)
+        jac_feat = np.sqrt(nR_raw**2 + nphi_raw**2 + nZ_raw**2 + 1e-16)
+        nR = nR_raw / jac_feat
+        nphi = nphi_raw / jac_feat
+        nZ = nZ_raw / jac_feat
+        da = (jac_feat * d_th * d_ze).reshape(-1)
 
     cze = np.cos(ze_1d)[:, None]
     sze = np.sin(ze_1d)[:, None]
@@ -274,17 +316,18 @@ def extract_surface_cloud(
             nZ,
             np.clip(dR_ze / (a_n * nf_f), -8.0, 8.0),
             np.clip(dZ_ze / (a_n * nf_f), -8.0, 8.0),
-            np.clip(np.log(jac / max(a_n, 1e-4) + 1e-4), -5.0, 5.0),
+            np.clip(np.log(jac_feat / max(a_n, 1e-4) + 1e-4), -5.0, 5.0),
             np.cos(th_geom),
             np.sin(th_geom),
         ],
         axis=-1,
-    ).reshape(-1, D_SURF)  # (256, 16)
+    ).reshape(-1, D_SURF)
 
     return {
         "surf_feats": feats.astype(np.float32),
         "surf_xyz": xyz.astype(np.float32),
         "surf_nrm": nrm_xyz.astype(np.float32),
+        "surf_da": da.astype(np.float32),
         "surf_ze": ze_flat.astype(np.float32),
         "axis_rz_fp": axis_rz_fp.astype(np.float32),
         "minor_radius_n": float(a_n),
@@ -577,6 +620,33 @@ def coils_to_canonical_local(
     return out
 
 
+def project_current_simplex_np(u_raw: np.ndarray, mask_c: np.ndarray | None = None) -> np.ndarray:
+    """Locked positive normalized current simplex: u = 0.5*tanh(u_raw), I_c = Nc*exp(u)/sum exp(u).
+
+    Guarantees I_c > 0, mean(I) == 1, max(I)/min(I) < e^1 = 2.718, max(I)/mean(I) < 2.718,
+    and net_eff == 1.0 (eliminates zero-current collapse & canceling-dipole exploits).
+    """
+    u = 0.5 * np.tanh(np.asarray(u_raw, dtype=np.float64))
+    if mask_c is None:
+        w = np.exp(u)
+        return (w * float(len(u)) / np.maximum(np.sum(w), 1e-12)).astype(np.float64)
+    m = np.asarray(mask_c, dtype=np.float64)
+    n_act = np.maximum(np.sum(m, axis=-1, keepdims=True), 1.0)
+    w = np.exp(u) * m
+    return (w * n_act / np.maximum(np.sum(w, axis=-1, keepdims=True), 1e-12)).astype(np.float64)
+
+
+def project_current_simplex_jax(u_raw, mask_c):
+    """JAX counterpart of `project_current_simplex_np` (exact `<= 2.718` positive gauge)."""
+    import jax.numpy as jnp
+
+    m = mask_c.astype(jnp.float32)
+    n_act = jnp.maximum(jnp.sum(m, axis=-1, keepdims=True), 1.0)
+    u = 0.5 * jnp.tanh(jnp.asarray(u_raw, jnp.float32))
+    w = jnp.exp(u) * m
+    return w * n_act / jnp.maximum(jnp.sum(w, axis=-1, keepdims=True), 1e-8)
+
+
 def local_to_desc_coils(
     local_arr: np.ndarray,
     ax_c: np.ndarray,
@@ -584,6 +654,7 @@ def local_to_desc_coils(
     minor_radius_n: float,
     R0: float = 1.0,
     cur_scale: float = 3e5,
+    use_current_simplex: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Exact inverse of `coils_to_canonical_local`: (nc, 46) -> DESC (cx, cy, cz, currents)."""
     arr = np.asarray(local_arr, dtype=np.float64)
@@ -602,7 +673,8 @@ def local_to_desc_coils(
     cx = (cp * U - sp * V) * R0_f
     cy = (sp * U + cp * V) * R0_f
     cz = Z * R0_f
-    cur = arr[:, 45] * float(cur_scale) * R0_f
+    cur_rel = project_current_simplex_np(arr[:, 45] - 1.0) if use_current_simplex else arr[:, 45]
+    cur = cur_rel * float(cur_scale) * R0_f
     return cx, cy, cz, cur
 
 
@@ -667,6 +739,7 @@ def default_model_config() -> dict[str, Any]:
         "l_coil": 6,
         "h_coil": 8,
         "mlp_mult": 2.5,
+        "ada_rank": 0,  # 0 = legacy dense AdaLN; >0 (e.g. 48) = low-rank AdaLN (AMP-Flow v3)
         "nc_max": NC_MAX,
         "n_surf": N_SURF,
         "d_surf_in": D_SURF,
@@ -674,8 +747,36 @@ def default_model_config() -> dict[str, Any]:
         "d_glob": D_GLOB,
         "latent_dim": LATENT_DIM,
         "residual_base": False,
+        "anchor_mode": "circ",  # "circ" (legacy) or "cinf" (AMP-Flow v3 C^inf heat-flow anchor)
+        "use_current_simplex": False,
         "use_bf16": False,
     }
+
+
+def _init_ada_proj(k, d_in: int, d_out: int, rank: int):
+    import jax
+    import jax.numpy as jnp
+
+    if rank > 0:
+        # Low-rank AdaLN-Zero: c -> W1 (d_in, r) -> SiLU -> W2 (r, d_out) [zero-init!]
+        return {
+            "ada_w1": _glorot(k, (d_in, rank)),
+            "ada_w2": jnp.zeros((rank, d_out), dtype=jnp.float32),
+            "ada_b": jnp.zeros(d_out, dtype=jnp.float32),
+        }
+    return {
+        "ada_w": jnp.zeros((d_in, d_out), dtype=jnp.float32),
+        "ada_b": jnp.zeros(d_out, dtype=jnp.float32),
+    }
+
+
+def _apply_ada_proj(cond, blk: dict[str, Any], bf16: bool):
+    import jax
+
+    h = jax.nn.silu(cond)
+    if "ada_w1" in blk:
+        return _mm(jax.nn.silu(_mm(h, blk["ada_w1"], bf16)), blk["ada_w2"], bf16) + blk["ada_b"]
+    return _mm(h, blk["ada_w"], bf16) + blk["ada_b"]
 
 
 def _glorot(key, shape, scale: float = 1.0):
@@ -701,6 +802,7 @@ def init_fm_params(key, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     hc = int(cfg["h_coil"])
     dm_s = int(ds * float(cfg["mlp_mult"]))
     dm_c = int(dc * float(cfg["mlp_mult"]))
+    ada_r = int(cfg.get("ada_rank", 0))
 
     def next_k(k):
         k, sub = jax.random.split(k)
@@ -725,23 +827,21 @@ def init_fm_params(key, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     for _ in range(ls):
         ks = jax.random.split(k, 12)
         k = ks[0]
-        surf_blocks.append(
-            {
-                "norm1": jnp.ones(ds),
-                "slice_w": _glorot(ks[1], (ds, ns)),
-                "slice_b": jnp.zeros(ns),
-                "wq": _glorot(ks[2], (ds, ds)),
-                "wk": _glorot(ks[3], (ds, ds)),
-                "wv": _glorot(ks[4], (ds, ds)),
-                "wo": _glorot(ks[5], (ds, ds), scale=0.3),
-                "norm2": jnp.ones(ds),
-                "w_gate": _glorot(ks[6], (ds, dm_s)),
-                "w_up": _glorot(ks[7], (ds, dm_s)),
-                "w_down": _glorot(ks[8], (dm_s, ds), scale=0.3),
-                "ada_w": jnp.zeros((ds, 6 * ds)),  # AdaLN-Zero init!
-                "ada_b": jnp.zeros(6 * ds),
-            }
-        )
+        sb = {
+            "norm1": jnp.ones(ds),
+            "slice_w": _glorot(ks[1], (ds, ns)),
+            "slice_b": jnp.zeros(ns),
+            "wq": _glorot(ks[2], (ds, ds)),
+            "wk": _glorot(ks[3], (ds, ds)),
+            "wv": _glorot(ks[4], (ds, ds)),
+            "wo": _glorot(ks[5], (ds, ds), scale=0.3),
+            "norm2": jnp.ones(ds),
+            "w_gate": _glorot(ks[6], (ds, dm_s)),
+            "w_up": _glorot(ks[7], (ds, dm_s)),
+            "w_down": _glorot(ks[8], (dm_s, ds), scale=0.3),
+        }
+        sb.update(_init_ada_proj(ks[9], ds, 6 * ds, min(ada_r, ds) if ada_r > 0 else 0))
+        surf_blocks.append(sb)
     k, s1 = next_k(k)
     surf_to_coil = {"norm": jnp.ones(ds), "w": _glorot(s1, (ds, dc)), "b": jnp.zeros(dc)}
 
@@ -754,46 +854,44 @@ def init_fm_params(key, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         "b2": jnp.zeros(dc),
     }
 
-    # Coil DiT Velocity Network blocks (Self-Attn w/ rel angle + Cross-Attn to 256 surface pts w/ rel angle + SwiGLU)
+    # Coil DiT Velocity Network blocks (Self-Attn w/ rel angle + Cross-Attn to surface pts w/ cached K/V + SwiGLU)
     coil_blocks = []
     for _ in range(lc):
         ks = jax.random.split(k, 18)
         k = ks[0]
-        coil_blocks.append(
-            {
-                "norm_sa": jnp.ones(dc),
-                "sa_wq": _glorot(ks[1], (dc, dc)),
-                "sa_wk": _glorot(ks[2], (dc, dc)),
-                "sa_wv": _glorot(ks[3], (dc, dc)),
-                "sa_wo": _glorot(ks[4], (dc, dc), scale=0.3),
-                "sa_rel_w1": _glorot(ks[5], (6, 32)),
-                "sa_rel_b1": jnp.zeros(32),
-                "sa_rel_w2": _glorot(ks[6], (32, hc), scale=0.2),
-                "norm_ca": jnp.ones(dc),
-                "ca_wq": _glorot(ks[7], (dc, dc)),
-                "ca_wk": _glorot(ks[8], (dc, dc)),
-                "ca_wv": _glorot(ks[9], (dc, dc)),
-                "ca_wo": _glorot(ks[10], (dc, dc), scale=0.3),
-                "ca_rel_w1": _glorot(ks[11], (5, 32)),
-                "ca_rel_b1": jnp.zeros(32),
-                "ca_rel_w2": _glorot(ks[12], (32, hc), scale=0.2),
-                "norm_ff": jnp.ones(dc),
-                "w_gate": _glorot(ks[13], (dc, dm_c)),
-                "w_up": _glorot(ks[14], (dc, dm_c)),
-                "w_down": _glorot(ks[15], (dm_c, dc), scale=0.3),
-                "ada_w": jnp.zeros((dc, 9 * dc)),  # 3 sub-layers x (shift, scale, gate)
-                "ada_b": jnp.zeros(9 * dc),
-            }
-        )
+        cb = {
+            "norm_sa": jnp.ones(dc),
+            "sa_wq": _glorot(ks[1], (dc, dc)),
+            "sa_wk": _glorot(ks[2], (dc, dc)),
+            "sa_wv": _glorot(ks[3], (dc, dc)),
+            "sa_wo": _glorot(ks[4], (dc, dc), scale=0.3),
+            "sa_rel_w1": _glorot(ks[5], (6, 32)),
+            "sa_rel_b1": jnp.zeros(32),
+            "sa_rel_w2": _glorot(ks[6], (32, hc), scale=0.2),
+            "norm_ca": jnp.ones(dc),
+            "ca_wq": _glorot(ks[7], (dc, dc)),
+            "ca_wk": _glorot(ks[8], (dc, dc)),
+            "ca_wv": _glorot(ks[9], (dc, dc)),
+            "ca_wo": _glorot(ks[10], (dc, dc), scale=0.3),
+            "ca_rel_w1": _glorot(ks[11], (5, 32)),
+            "ca_rel_b1": jnp.zeros(32),
+            "ca_rel_w2": _glorot(ks[12], (32, hc), scale=0.2),
+            "norm_ff": jnp.ones(dc),
+            "w_gate": _glorot(ks[13], (dc, dm_c)),
+            "w_up": _glorot(ks[14], (dc, dm_c)),
+            "w_down": _glorot(ks[15], (dm_c, dc), scale=0.3),
+        }
+        cb.update(_init_ada_proj(ks[16], dc, 9 * dc, ada_r))
+        coil_blocks.append(cb)
 
     # Final output head (AdaLN-Zero -> linear velocity prediction)
+    k, s_oh = next_k(k)
     out_head = {
         "norm": jnp.ones(dc),
-        "ada_w": jnp.zeros((dc, 2 * dc)),
-        "ada_b": jnp.zeros(2 * dc),
         "w": jnp.zeros((dc, LATENT_DIM)),  # DiT zero-init final projection!
         "b": jnp.zeros(LATENT_DIM),
     }
+    out_head.update(_init_ada_proj(s_oh, dc, 2 * dc, ada_r))
 
     return {
         "glob_enc": glob_enc,
@@ -876,7 +974,7 @@ def encode_surface(
     h = _mm(surf_feats, params["surf_in"]["w"], bf16) + params["surf_in"]["b"]
     dk = drop_key
     for blk in params["surf_blocks"]:
-        ada = _mm(jax.nn.silu(c_enc), blk["ada_w"], bf16) + blk["ada_b"]
+        ada = _apply_ada_proj(c_enc, blk, bf16)
         sh1, sc1, g1, sh2, sc2, g2 = jnp.split(ada, 6, axis=-1)
 
         # 1. Physics-Slice Attention (Transolver)
@@ -908,6 +1006,20 @@ def encode_surface(
     return surf_h, c_dec
 
 
+def precompute_ca_kv(params: dict[str, Any], surf_h, cfg: dict[str, Any]):
+    """Precompute static coil-surface cross-attention K/V projections ONCE before ODE integration!"""
+    dc = int(cfg["d_coil"])
+    hc = int(cfg["h_coil"])
+    hd_c = dc // hc
+    bf16 = bool(cfg.get("use_bf16", False))
+    kv_list = []
+    for blk in params["coil_blocks"]:
+        kc = _mm(surf_h, blk["ca_wk"], bf16).reshape(*surf_h.shape[:-1], hc, hd_c)
+        vc = _mm(surf_h, blk["ca_wv"], bf16).reshape(*surf_h.shape[:-1], hc, hd_c)
+        kv_list.append((kc, vc))
+    return kv_list
+
+
 def predict_velocity(
     params: dict[str, Any],
     surf_h,
@@ -922,10 +1034,12 @@ def predict_velocity(
     cfg: dict[str, Any],
     drop_rate: float = 0.0,
     drop_key=None,
+    ca_kv_cache=None,
 ):
     """Predict local-frame velocity v_hat (..., nc_pad, 46) given pre-encoded surface & noisy state x_t.
 
     Supports arbitrary leading batch/sample dimensions (e.g. (B,) or (K,) or scalar) and arbitrary nc!
+    When `ca_kv_cache` is provided (from `precompute_ca_kv`), skips recomputing static K/V on every NFE!
     """
     import jax
     import jax.numpy as jnp
@@ -976,8 +1090,8 @@ def predict_velocity(
     mask_k = mask_c[..., None, None, :]
     dk = drop_key
 
-    for blk in params["coil_blocks"]:
-        ada = _mm(jax.nn.silu(cond), blk["ada_w"], bf16) + blk["ada_b"]
+    for bi_idx, blk in enumerate(params["coil_blocks"]):
+        ada = _apply_ada_proj(cond, blk, bf16)
         sh1, sc1, g1, sh2, sc2, g2, sh3, sc3, g3 = jnp.split(ada, 9, axis=-1)
         if dk is not None and drop_rate > 0.0:
             dk, k1, k2, k3 = jax.random.split(dk, 4)
@@ -997,11 +1111,14 @@ def predict_velocity(
         out_sa = _mm(jnp.einsum("...hij,...jhd->...ihd", att_sa, v).reshape(*h_n.shape[:-1], dc), blk["sa_wo"], bf16)
         h = h + _dropout(g1[..., None, :] * out_sa, drop_rate, k1)
 
-        # 2. Coil-Surface Cross-Attention into all 256 Transolver surface tokens with relative angle bias
+        # 2. Coil-Surface Cross-Attention (uses cached K/V when available!)
         h_c = _rms_norm(h, blk["norm_ca"]) * (1.0 + sc2[..., None, :]) + sh2[..., None, :]
         qc = _mm(h_c, blk["ca_wq"], bf16).reshape(*h_c.shape[:-1], hc, hd_c)
-        kc = _mm(surf_h, blk["ca_wk"], bf16).reshape(*surf_h.shape[:-1], hc, hd_c)
-        vc = _mm(surf_h, blk["ca_wv"], bf16).reshape(*surf_h.shape[:-1], hc, hd_c)
+        if ca_kv_cache is not None:
+            kc, vc = ca_kv_cache[bi_idx]
+        else:
+            kc = _mm(surf_h, blk["ca_wk"], bf16).reshape(*surf_h.shape[:-1], hc, hd_c)
+            vc = _mm(surf_h, blk["ca_wv"], bf16).reshape(*surf_h.shape[:-1], hc, hd_c)
         bias_cs = _mm(jax.nn.silu(_mm(rel_cs, blk["ca_rel_w1"], bf16) + blk["ca_rel_b1"]), blk["ca_rel_w2"], bf16)
         bias_cs = jnp.moveaxis(bias_cs, -1, -3)
         logits_ca = jnp.einsum("...ihd,...jhd->...hij", qc, kc) / math.sqrt(float(hd_c)) + bias_cs
@@ -1015,7 +1132,7 @@ def predict_velocity(
         h = h + _dropout(g3[..., None, :] * ff, drop_rate, k3)
 
     oh = params["out_head"]
-    ada_o = _mm(jax.nn.silu(cond), oh["ada_w"], bf16) + oh["ada_b"]
+    ada_o = _apply_ada_proj(cond, oh, bf16)
     sho, sco = jnp.split(ada_o, 2, axis=-1)
     h_o = _rms_norm(h, oh["norm"]) * (1.0 + sco[..., None, :]) + sho[..., None, :]
     v_hat = h_o @ oh["w"] + oh["b"]
@@ -1048,6 +1165,8 @@ def sample_flow_ode(
 
     K = z0.shape[0]
     surf_h_1, c_dec_1 = encode_surface(params, surf_feats, glob_cond, cfg)
+    ca_kv_1 = precompute_ca_kv(params, surf_h_1, cfg)
+    ca_kv = [(jnp.broadcast_to(kc[None], (K,) + kc.shape), jnp.broadcast_to(vc[None], (K,) + vc.shape)) for kc, vc in ca_kv_1]
     surf_h = jnp.broadcast_to(surf_h_1[None], (K,) + surf_h_1.shape)
     c_dec = jnp.broadcast_to(c_dec_1[None], (K,) + c_dec_1.shape)
     sze_k = jnp.broadcast_to(surf_ze[None], (K,) + surf_ze.shape)
@@ -1059,14 +1178,16 @@ def sample_flow_ode(
     use_cfg = (cfg_scale != 1.0) and (glob_uncond is not None)
     if use_cfg:
         surf_hu_1, c_decu_1 = encode_surface(params, surf_feats, glob_uncond, cfg)
+        ca_kvu_1 = precompute_ca_kv(params, surf_hu_1, cfg)
+        ca_kvu = [(jnp.broadcast_to(kc[None], (K,) + kc.shape), jnp.broadcast_to(vc[None], (K,) + vc.shape)) for kc, vc in ca_kvu_1]
         surf_hu = jnp.broadcast_to(surf_hu_1[None], (K,) + surf_hu_1.shape)
         c_decu = jnp.broadcast_to(c_decu_1[None], (K,) + c_decu_1.shape)
 
     def vel_fn(x, t_scalar):
         t_k = jnp.full((K,), t_scalar, dtype=jnp.float32)
-        v_c = predict_velocity(params, surf_h, sze_k, c_dec, x, t_k, ctx_k, phi_k, msk_k, nfp_k, cfg)
+        v_c = predict_velocity(params, surf_h, sze_k, c_dec, x, t_k, ctx_k, phi_k, msk_k, nfp_k, cfg, ca_kv_cache=ca_kv)
         if use_cfg:
-            v_u = predict_velocity(params, surf_hu, sze_k, c_decu, x, t_k, ctx_k, phi_k, msk_k, nfp_k, cfg)
+            v_u = predict_velocity(params, surf_hu, sze_k, c_decu, x, t_k, ctx_k, phi_k, msk_k, nfp_k, cfg, ca_kv_cache=ca_kvu)
             return v_u + cfg_scale * (v_c - v_u)
         return v_c
 
@@ -1252,12 +1373,13 @@ def make_differentiable_physics_loss_fn(p_bs: int = 32, p_geom: int = 48):
     gap = np.minimum(np.abs(ix[:, None] - ix[None, :]), p_geom - np.abs(ix[:, None] - ix[None, :]))
     self_far_mask = jnp.asarray(gap >= 3)
 
-    # Precompute symmetry matrix table for nfp = 1..8 (shape (9, 16, 3, 3) and signs (9, 16))
-    S_MAX = 16
-    R_tab = np.zeros((9, S_MAX, 3, 3), dtype=np.float32)
-    s_tab = np.zeros((9, S_MAX), dtype=np.float32)
-    m_tab = np.zeros((9, S_MAX), dtype=np.float32)
-    for nf in range(1, 9):
+    # Precompute symmetry matrix table for nfp = 1..12 (shape (13, 24, 3, 3) and signs (13, 24))
+    NFP_MAX = 12
+    S_MAX = 2 * NFP_MAX  # 24
+    R_tab = np.zeros((NFP_MAX + 1, S_MAX, 3, 3), dtype=np.float32)
+    s_tab = np.zeros((NFP_MAX + 1, S_MAX), dtype=np.float32)
+    m_tab = np.zeros((NFP_MAX + 1, S_MAX), dtype=np.float32)
+    for nf in range(1, NFP_MAX + 1):
         for k in range(nf):
             ang = 2.0 * math.pi * k / float(nf)
             ca, sa = math.cos(ang), math.sin(ang)
@@ -1271,7 +1393,7 @@ def make_differentiable_physics_loss_fn(p_bs: int = 32, p_geom: int = 48):
     s_tab_j = jnp.asarray(s_tab)
     m_tab_j = jnp.asarray(m_tab)
 
-    def eval_single(local_46, ax_c, phi_c, mask_c, nfp, surf_xyz, surf_nrm, minor_radius_n, reqs):
+    def eval_single(local_46, ax_c, phi_c, mask_c, nfp, surf_xyz, surf_nrm, minor_radius_n, reqs, surf_da=None, use_current_simplex=False):
         """Evaluate exact physics metrics & differentiable losses for ONE coilset (R0=1 scale)."""
         a = jnp.maximum(jnp.asarray(minor_radius_n, jnp.float32), 1e-4)
         U = local_46[:, 0:15] * a
@@ -1285,19 +1407,26 @@ def make_differentiable_physics_loss_fn(p_bs: int = 32, p_geom: int = 48):
         cy = sp * U + cp * V
         cz = Z
         C = jnp.stack([cx, cy, cz], axis=1)  # (NC_MAX, 3, 15)
-        cur = local_46[:, 45] * mask_c.astype(jnp.float32)  # masked inactive currents = 0!
+        if use_current_simplex:
+            cur = project_current_simplex_jax(local_46[:, 45] - 1.0, mask_c)
+        else:
+            # Always scale-normalize mean|I|==1 to prevent zero-current collapse exploit!
+            raw_cur = local_46[:, 45] * mask_c.astype(jnp.float32)
+            n_act = jnp.maximum(jnp.sum(mask_c.astype(jnp.float32)), 1.0)
+            mean_abs = jnp.sum(jnp.abs(raw_cur)) / n_act
+            cur = raw_cur / jnp.maximum(mean_abs, 1e-3)
 
-        nf_i = jnp.clip(jnp.asarray(nfp, jnp.int32), 1, 8)
-        R_sym = R_tab_j[nf_i]  # (16, 3, 3)
-        s_sym = s_tab_j[nf_i]  # (16,)
-        m_sym = m_tab_j[nf_i]  # (16,)
+        nf_i = jnp.clip(jnp.asarray(nfp, jnp.int32), 1, NFP_MAX)
+        R_sym = R_tab_j[nf_i]  # (24, 3, 3)
+        s_sym = s_tab_j[nf_i]  # (24,)
+        m_sym = m_tab_j[nf_i]  # (24,)
 
-        # 1. Exact Biot-Savart on all 256 half-period surface points
+        # 1. Exact Biot-Savart on all half-period surface points
         r_bs = jnp.einsum("cdk,pk->cpd", C, B_bs_j)          # (NC, P_bs, 3)
         dl_bs = jnp.einsum("cdk,pk->cpd", C, dB_bs_dt_j)     # (NC, P_bs, 3)
-        r_all = jnp.einsum("sij,cpj->scpi", R_sym, r_bs)     # (16, NC, P_bs, 3)
+        r_all = jnp.einsum("sij,cpj->scpi", R_sym, r_bs)     # (24, NC, P_bs, 3)
         dl_all = jnp.einsum("sij,cpj->scpi", R_sym, dl_bs)
-        w_sc = (m_sym[:, None] * mask_c.astype(jnp.float32)[None, :])  # (16, NC)
+        w_sc = (m_sym[:, None] * mask_c.astype(jnp.float32)[None, :])  # (24, NC)
         I_all = (s_sym[:, None] * cur[None, :] * w_sc)[:, :, None, None]
         r_flat = r_all.reshape(-1, 3)
         Idl_flat = (dl_all * I_all).reshape(-1, 3)
@@ -1312,7 +1441,13 @@ def make_differentiable_physics_loss_fn(p_bs: int = 32, p_geom: int = 48):
         B_mag = jnp.sqrt(jnp.sum(B * B, axis=-1) + 1e-10)
         bn = jnp.abs(jnp.sum(B * surf_nrm, axis=-1)) / B_mag
         fe_max = jnp.max(bn)
-        bn_rms = jnp.sqrt(jnp.mean(bn * bn) + 1e-12)
+        if surf_da is not None:
+            da_w = jnp.maximum(surf_da, 1e-12)
+            da_w = da_w / jnp.sum(da_w)
+            bn_rms = jnp.sqrt(jnp.sum(da_w * bn * bn) + 1e-12)
+        else:
+            da_w = None
+            bn_rms = jnp.sqrt(jnp.mean(bn * bn) + 1e-12)
 
         # 2. Curve geometry (curvature, speed ratio, intra-coil self-clearance!)
         p_g = jnp.einsum("cdk,pk->cpd", C, B_g_j)     # (NC, P_g, 3)
@@ -1330,24 +1465,35 @@ def make_differentiable_physics_loss_fn(p_bs: int = 32, p_geom: int = 48):
         d_self_min_per_coil = jnp.min(d_self, axis=(1, 2))
         d_self_min = jnp.min(jnp.where(mask_c, d_self_min_per_coil, 1e3))
 
-        # 3. Coil-to-plasma distance against contiguous 3-half-period surface band [R0, R1, R3] (exact!)
-        # Wait: for nfp=1, R_sym has only 2 valid symmetries (index 0, 1); m_sym[3]=0 so mask via m_sym!
+        # 3. Coil-to-plasma distance against contiguous 3-half-period band + opposite-torus guard (for compact A<5 / nfp<=2!)
         s_band_0 = surf_xyz
         s_band_1 = surf_xyz @ R_sym[1].T
         s_band_3 = jnp.where(m_sym[3] > 0.5, surf_xyz @ R_sym[3].T, surf_xyz @ R_sym[1].T)
-        surf_band = jnp.concatenate([s_band_0, s_band_1, s_band_3], axis=0)  # (768, 3)
-        d_cp2 = jnp.sum((p_g[:, :, None, :] - surf_band[None, None, :, :]) ** 2, axis=-1)  # (NC, P_g, 768)
+        # Include opposite-side symmetry image (idx = 2*(nfp//2)) so compact low-A coils cannot clip across torus!
+        opp_idx = jnp.clip(2 * (nf_i // 2), 0, S_MAX - 1)
+        s_band_opp = jnp.where(m_sym[opp_idx] > 0.5, surf_xyz @ R_sym[opp_idx].T, s_band_1)
+        surf_band = jnp.concatenate([s_band_0, s_band_1, s_band_3, s_band_opp], axis=0)
+        d_cp2 = jnp.sum((p_g[:, :, None, :] - surf_band[None, None, :, :]) ** 2, axis=-1)
         d_cp_pts = jnp.sqrt(jnp.min(d_cp2, axis=-1) + (1e-4 * a) ** 2) / a  # (NC, P_g)
         cp_min = jnp.min(jnp.where(mask_c[:, None], d_cp_pts, 1e3))
 
+        # Inboard torus-hole guard: R_coil >= R_bore (prevents crossing Z-axis on compact low-A tokamaks!)
+        R_pts = jnp.sqrt(p_g[:, :, 0] ** 2 + p_g[:, :, 1] ** 2 + 1e-10)
+        nc_act = jnp.maximum(jnp.sum(mask_c.astype(jnp.float32)), 1.0)
+        r_bore = jnp.maximum(
+            0.25 * a,
+            1.05 * reqs[0] * a / (2.0 * jnp.sin(math.pi / (2.0 * nf_i.astype(jnp.float32) * nc_act)) + 1e-6),
+        )
+        r_bore_min = jnp.min(jnp.where(mask_c[:, None], R_pts / a, 1e3))
+
         # 4. Coil-to-coil distance against ALL active other coils (including symmetry images!) via BLAS-SGEMM
-        p_all = jnp.einsum("sij,cpj->scpi", R_sym, p_g)  # (16, NC, P_g, 3)
-        act_sc = (w_sc > 0.5).reshape(-1)  # (16*NC,)
+        p_all = jnp.einsum("sij,cpj->scpi", R_sym, p_g)  # (S_MAX, NC, P_g, 3)
+        act_sc = (w_sc > 0.5).reshape(-1)
         idx_u = jnp.arange(NC_MAX)
         idx_all = jnp.arange(S_MAX * NC_MAX)
-        p_all_pts = p_all.reshape(-1, 3)  # (16*NC*P_g, 3)
-        p_all_n2 = jnp.sum(p_all_pts * p_all_pts, axis=-1)  # (16*NC*P_g,)
-        slot_of_pt = jnp.repeat(idx_all, p_geom)  # (16*NC*P_g,)
+        p_all_pts = p_all.reshape(-1, 3)
+        p_all_n2 = jnp.sum(p_all_pts * p_all_pts, axis=-1)
+        slot_of_pt = jnp.repeat(idx_all, p_geom)
         act_pt = jnp.repeat(act_sc, p_geom)
 
         def _min_cc_coil(ci):
@@ -1361,13 +1507,11 @@ def make_differentiable_physics_loss_fn(p_bs: int = 32, p_geom: int = 48):
         d_cc_pts = jax.vmap(_min_cc_coil)(idx_u)  # (NC, P_g)
         cc_min = jnp.min(jnp.where(mask_c[:, None], d_cc_pts, 1e3))
 
-        # 5. Smooth physics losses: FULL RMS Biot-Savart + C1-smooth per-point cc/cp/cv + impenetrable walls
+        # 5. Smooth physics losses: area-weighted Biot-Savart + C1-smooth cc/cp/cv/self/cusp/bore
         req_cc, req_cp, req_cv, req_fe = reqs[0], reqs[1], reqs[2], reqs[3]
         fe_scale = jnp.maximum(req_fe, 0.005)
-        l_fe = (
-            jnp.mean((bn / fe_scale) ** 2)
-            + jnp.log1p((fe_max / fe_scale) ** 2)
-        )
+        bn_mse = jnp.sum(da_w * (bn / fe_scale) ** 2) if da_w is not None else jnp.mean((bn / fe_scale) ** 2)
+        l_fe = bn_mse + jnp.log1p((fe_max / fe_scale) ** 2)
         m_pts = mask_c.astype(jnp.float32)[:, None]
         n_act_coils = jnp.maximum(jnp.sum(m_pts), 1.0)
         l_cp = (
@@ -1379,20 +1523,18 @@ def make_differentiable_physics_loss_fn(p_bs: int = 32, p_geom: int = 48):
             + 0.45 * jnp.sum(m_pts * jnp.maximum(0.28 / jnp.maximum(d_cc_pts, 0.04) - 1.0, 0.0) ** 2) / n_act_coils
         )
         l_cv = jnp.sum(m_pts * (jnp.maximum(kappa_a - 0.92 * req_cv, 0.0) / jnp.maximum(req_cv, 0.5)) ** 2) / n_act_coils
-        # Explicit intra-coil self-clearance penalty (target >= 0.18 a, 4.5x above our 0.04 a gate!)
         l_self = jnp.sum(
             mask_c.astype(jnp.float32)[:, None, None]
             * jnp.maximum(0.18 - d_self, 0.0) ** 2
         ) / (n_act_coils * p_geom)
+        l_bore = jnp.sum(m_pts * (jnp.maximum(r_bore - R_pts, 0.0) / a) ** 2) / n_act_coils
 
         spd_mean = jnp.mean(spd, axis=-1, keepdims=True)
         spd_rat = spd / (spd_mean + 1e-6)
         l_cusp = jnp.sum(m_pts * jnp.maximum(0.40 - spd_rat, 0.0) ** 2) / n_act_coils
 
-        # Differentiable 3D PCA out-of-plane RMS (sigma_3 / a) per coil for optional planarity steering!
-        # Distinct tiny diagonal jitter avoids degenerate-eigenvalue NaNs in eigvalsh VJP on padded/circular coils.
         p_ctr = p_g - jnp.mean(p_g, axis=1, keepdims=True)
-        cov = jnp.einsum("cpi,cpj->cij", p_ctr, p_ctr) / float(p_geom)  # (NC, 3, 3)
+        cov = jnp.einsum("cpi,cpj->cij", p_ctr, p_ctr) / float(p_geom)
         diag_eps = jnp.diag(jnp.array([1e-10, 2e-10, 3e-10], dtype=jnp.float32))[None, :, :]
         evals = jnp.linalg.eigvalsh(cov + diag_eps)
         sigma3_a = jnp.sqrt(jnp.maximum(evals[:, 0], 0.0) + 1e-10) / a
@@ -1405,6 +1547,7 @@ def make_differentiable_physics_loss_fn(p_bs: int = 32, p_geom: int = 48):
             "cp_min": cp_min,
             "cv_max": cv_max,
             "d_self_min": d_self_min,
+            "r_bore_min": r_bore_min,
             "sigma3_a_max": jnp.max(jnp.where(mask_c, sigma3_a, 0.0)),
             "loss_fe": l_fe,
             "loss_cp": l_cp,
@@ -1412,6 +1555,7 @@ def make_differentiable_physics_loss_fn(p_bs: int = 32, p_geom: int = 48):
             "loss_cv": l_cv,
             "loss_self": l_self,
             "loss_cusp": l_cusp,
+            "loss_bore": l_bore,
             "loss_planar": l_planar,
         }
 
