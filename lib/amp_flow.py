@@ -635,6 +635,7 @@ def eval_biot_savart_chunked_jax(
         P_bs = r_all.shape[2]
         I_flat = jnp.repeat(I_sc.reshape(-1), P_bs)[:, None]  # (M, 1)
 
+        @jax.checkpoint
         def _chunk_hh(_, xs_c):
             R1 = xs_c[:, None, :] - r1[None, :, :]  # (C, M, 3)
             R2 = xs_c[:, None, :] - r2[None, :, :]
@@ -654,6 +655,7 @@ def eval_biot_savart_chunked_jax(
     r_flat = r_all.reshape(-1, 3)
     Idl_flat = (dl_all * I_sc[:, :, None, None]).reshape(-1, 3)
 
+    @jax.checkpoint
     def _chunk_dip(_, xs_c):
         diff = xs_c[:, None, :] - r_flat[None, :, :]
         r2 = jnp.sum(diff * diff, axis=-1, keepdims=True) + 1e-8
@@ -816,6 +818,7 @@ def make_amp_physics_engine(
         p_all_n2 = jnp.sum(p_all_pts * p_all_pts, axis=-1)
         act_pt = jnp.repeat(act_sc, p_geom)
 
+        @jax.checkpoint
         def _surf_dcp_chunk(_, xs_c):
             x_n2 = jnp.sum(xs_c * xs_c, axis=-1, keepdims=True)
             d2 = jnp.maximum(x_n2 + p_all_n2[None, :] - 2.0 * (xs_c @ p_all_pts.T), 0.0)
@@ -831,6 +834,7 @@ def make_amp_physics_engine(
         idx_u = jnp.arange(NC_MAX)
         slot_of_pt = jnp.repeat(jnp.arange(S_MAX_AMP * NC_MAX), p_geom)
 
+        @jax.checkpoint
         def _cc_coil(ci):
             qi = p_g[ci]
             q_n2 = jnp.sum(qi * qi, axis=-1, keepdims=True)

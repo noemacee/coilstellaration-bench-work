@@ -674,16 +674,16 @@ def run_phase2(args) -> int:
 
     rng_np = np.random.default_rng(args.seed + 123)
     cal_idx = jnp.asarray(rng_np.choice(cs_tr_idx, size=128, replace=False))
-    best_sig = 0.25
+    best_sig = 0.04
     best_gap = 1e9
-    for cand_s in (0.08, 0.14, 0.22, 0.32, 0.45):
+    for cand_s in (0.005, 0.012, 0.025, 0.05, 0.08, 0.14):
         frac_out = float(_probe_sigma_eta(cal_idx, jnp.float32(cand_s), jax.random.PRNGKey(42)))
         if abs(frac_out - 0.75) < best_gap:
             best_gap = abs(frac_out - 0.75)
             best_sig = cand_s
-        print(f"    [sigma_eta cal] sigma={cand_s:.2f} -> outside_Omega_eps={frac_out:.3f}", flush=True)
+        print(f"    [sigma_eta cal] sigma={cand_s:.3f} -> outside_Omega_eps={frac_out:.3f}", flush=True)
     sigma_eta = jnp.float32(best_sig)
-    print(f"  Locked sigma_eta = {best_sig:.2f} (target 70-80% outside Omega_eps)", flush=True)
+    print(f"  Locked sigma_eta = {best_sig:.3f} (target 70-80% outside Omega_eps)", flush=True)
 
     # Fast 4-step Heun Phase I generator (FROZEN!) for generating realistic C^(0) starts on GPU!
     def _gen_phase1_batch(sf, sze, ctx, phi, msk, nfp, glob_b, z0):
@@ -726,8 +726,9 @@ def run_phase2(args) -> int:
         l_xyz, l_nrm, l_da, _ = jax.vmap(_make_loss_grid)(brc, bzs, nfp, u_ze, u_th)
 
         # Step 0 feedback features on 256-pt cloud (stop_gradient on input features!)
+        phys_ckpt = jax.checkpoint(phys_eval)
         loc0 = base_b + x0 * mode_std[None, None, :] + mode_mean[None, None, :]
-        ev0 = jax.vmap(phys_eval)(loc0, axc, phi, msk, nfp, sxyz, snrm, sda, a_b, reqs_b)
+        ev0 = jax.vmap(phys_ckpt)(loc0, axc, phi, msk, nfp, sxyz, snrm, sda, a_b, reqs_b)
         f_surf_0 = jax.lax.stop_gradient(ev0["f_surf"])
         f_coil_0 = jax.lax.stop_gradient(ev0["f_coil"])
         dx1 = af.apply_amp_feedback_step(
@@ -737,8 +738,8 @@ def run_phase2(args) -> int:
         loc1 = base_b + x1 * mode_std[None, None, :] + mode_mean[None, None, :]
 
         # Step 1 super-Nyquist loss + step 1 feedback features (MANDATORY stop_gradient on f_1!)
-        ev1_loss = jax.vmap(phys_eval)(loc1, axc, phi, msk, nfp, l_xyz, l_nrm, l_da, a_b, reqs_b, sxyz)
-        ev1_fb = jax.vmap(phys_eval)(jax.lax.stop_gradient(loc1), axc, phi, msk, nfp, sxyz, snrm, sda, a_b, reqs_b)
+        ev1_loss = jax.vmap(phys_ckpt)(loc1, axc, phi, msk, nfp, l_xyz, l_nrm, l_da, a_b, reqs_b, sxyz)
+        ev1_fb = jax.vmap(phys_ckpt)(jax.lax.stop_gradient(loc1), axc, phi, msk, nfp, sxyz, snrm, sda, a_b, reqs_b)
         f_surf_1 = jax.lax.stop_gradient(ev1_fb["f_surf"])
         f_coil_1 = jax.lax.stop_gradient(ev1_fb["f_coil"])
 
@@ -747,7 +748,7 @@ def run_phase2(args) -> int:
         )
         x2 = (x1 + dx2) * msk[:, :, None]
         loc2 = base_b + x2 * mode_std[None, None, :] + mode_mean[None, None, :]
-        ev2_loss = jax.vmap(phys_eval)(loc2, axc, phi, msk, nfp, l_xyz, l_nrm, l_da, a_b, reqs_b, sxyz)
+        ev2_loss = jax.vmap(phys_ckpt)(loc2, axc, phi, msk, nfp, l_xyz, l_nrm, l_da, a_b, reqs_b, sxyz)
 
         # Un-gated Dead-Zone Hinge-Proximal Loss (soft-capped only for extreme outlier stability!)
         cap = lambda z: 25.0 * jnp.log1p(jnp.maximum(z, 0.0) / 25.0)
@@ -804,10 +805,31 @@ def run_phase2(args) -> int:
             ctx, phi, axc, nfp, nc = ctx_all[real_idx], phi_all[real_idx], axc_all[real_idx], nfp_all[real_idx], nc_r
             a_b, el_b, reqs_b, x0_in, is_gt = a_n_u[bi], elong_u[bi], reqs_r, x_gt_pert, is_gt_r
 
-        (tot, aux), grads = jax.value_and_grad(_batch_loss, has_aux=True)(
-            p_fb, sf, sxyz, snrm, sda, sze, brc, bzs, ctx, phi, axc, nfp, nc, a_b, el_b, reqs_b, x0_in, is_gt, k_loss
-        )
-        grads = jax.tree_util.tree_map(lambda g: jnp.where(jnp.isfinite(g), g, jnp.zeros_like(g)), grads)
+        # Microbatch gradient accumulation (4 microbatches x 16 = exact batch=64 at 1/4 peak VRAM!)
+        n_mb = 4 if sf.shape[0] >= 32 and (sf.shape[0] % 4 == 0) else 1
+        mb_sz = sf.shape[0] // n_mb
+        vg_mb = jax.value_and_grad(_batch_loss, has_aux=True)
+
+        def _acc_mb(carry, mb_i):
+            tot_a, aux_a, g_a = carry
+            s0 = mb_i * mb_sz
+            sl = lambda arr: jax.lax.dynamic_slice_in_dim(arr, s0, mb_sz, axis=0)
+            (t_i, a_i), g_i = vg_mb(
+                p_fb, sl(sf), sl(sxyz), sl(snrm), sl(sda), sl(sze), sl(brc), sl(bzs),
+                sl(ctx), sl(phi), sl(axc), sl(nfp), sl(nc), sl(a_b), sl(el_b), sl(reqs_b),
+                sl(x0_in), sl(is_gt), jax.random.fold_in(k_loss, mb_i),
+            )
+            g_new = jax.tree_util.tree_map(lambda a, b: a + b, g_a, g_i)
+            aux_new = tuple(x + y for x, y in zip(aux_a, a_i))
+            return (tot_a + t_i, aux_new, g_new), None
+
+        z_grads = jax.tree_util.tree_map(jnp.zeros_like, p_fb)
+        z_aux = tuple(jnp.float32(0.0) for _ in range(6))
+        (tot_s, aux_s, grads_s), _ = jax.lax.scan(_acc_mb, (jnp.float32(0.0), z_aux, z_grads), jnp.arange(n_mb))
+        inv_mb = jnp.float32(1.0 / float(n_mb))
+        tot = tot_s * inv_mb
+        aux = tuple(x * inv_mb for x in aux_s)
+        grads = jax.tree_util.tree_map(lambda g: jnp.where(jnp.isfinite(g), g * inv_mb, jnp.zeros_like(g)), grads_s)
         ups, st_n = opt.update(grads, st, p_fb)
         p_n = optax.apply_updates(p_fb, ups)
         ema_n = jax.tree_util.tree_map(lambda e, x: 0.998 * e + 0.002 * x, ema_fb, p_n)
