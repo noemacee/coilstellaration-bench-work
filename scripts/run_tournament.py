@@ -630,15 +630,22 @@ def make_tournament_predictor(bet_name: str, ckpt_path: Path):
     p_fb = jax.tree_util.tree_map(lambda x: jnp.asarray(x, jnp.float32), ckpt["params_fb"]) if "params_fb" in ckpt else None
     p_pcg = jax.tree_util.tree_map(lambda x: jnp.asarray(x, jnp.float32), ckpt["params_pcg"]) if "params_pcg" in ckpt else None
 
+    use_active_slice = (jax.default_backend() == "cpu")
     jit_cache: dict[tuple[int, int, int, int], Any] = {}
 
     def _get_fn(K: int, nfp_val: int, nc_val: int, n_fb_pts: int):
-        kc = (int(K), int(nfp_val), int(nc_val), int(n_fb_pts))
+        kc = (int(K), int(nfp_val) if use_active_slice else 0, int(nc_val), int(n_fb_pts))
         if kc in jit_cache:
             return jit_cache[kc]
         if len(jit_cache) >= 64:
             jit_cache.clear()
-        phys_eval = af.make_amp_physics_engine(p_bs=int(cfg["p_bs"]), p_geom=int(cfg["p_geom"]), kernel=str(cfg["bs_kernel"]), cfg=cfg, fixed_nfp=int(nfp_val))
+        phys_eval = af.make_amp_physics_engine(
+            p_bs=int(cfg["p_bs"]),
+            p_geom=int(cfg["p_geom"]),
+            kernel=str(cfg["bs_kernel"]),
+            cfg=cfg,
+            fixed_nfp=int(nfp_val) if use_active_slice else None,
+        )
         pcg_fn = af.make_learned_pcggn_solver(phys_eval, mu_prox=float(cfg["mu_prox"]), n_gn_steps=1, cg_iters=4) if bet_name.startswith("bet_b") else None
 
         @jax.jit
@@ -706,21 +713,29 @@ def make_tournament_predictor(bet_name: str, ckpt_path: Path):
         rq = np.asarray(reqs, dtype=np.float64).copy()
         rq[0] = max(rq[0], 0.25); rq[1] = max(rq[1], 0.42); rq[2] = min(rq[2], 6.0); rq[3] = min(rq[3], 0.06)
         cl = scfm.extract_surface_cloud(r_cos, z_sin, nfp=int(nfp), sym=True, n_th=16, n_ze=16, minor_radius=minor_radius, canonical_arclength=True)
-        n_ze_fb = max(16, 2 * int(ncoils) + 4)
+        if use_active_slice:
+            n_ze_fb = max(16, 2 * int(ncoils) + 4)
+        else:
+            n_ze_fb = 16 if int(ncoils) <= 6 else (28 if int(ncoils) <= scfm.NC_MAX else 2 * int(ncoils) + 4)
         cl_fb = cl if n_ze_fb == 16 else scfm.extract_surface_cloud(r_cos, z_sin, nfp=int(nfp), sym=True, n_th=16, n_ze=n_ze_fb, minor_radius=minor_radius, canonical_arclength=True)
         ctx, phi_c, ax_c = scfm.extract_coil_local_context(r_cos, z_sin, nfp=int(nfp), ncoils=int(ncoils), axis_rz_fp=cl["axis_rz_fp"], minor_radius_n=cl["minor_radius_n"], R0=cl["R0"], reqs=rq)
         rc_p, zs_p = af.pad_boundary_fourier(r_cos, z_sin, R0=cl["R0"])
-        msk_act = np.ones((int(ncoils),), dtype=bool)
-        base_act = _anchor(jnp.asarray(rc_p), jnp.asarray(zs_p), jnp.asarray(ax_c), jnp.asarray(phi_c), jnp.asarray(msk_act), jnp.float32(rq[0]), jnp.float32(rq[1]), jnp.int32(nfp), jnp.float32(cl["minor_radius_n"]))
+        nc_buf = int(ncoils) if use_active_slice else max(scfm.NC_MAX, int(ncoils))
+        ctx_b = np.zeros((nc_buf, ctx.shape[1]), dtype=np.float32); ctx_b[:ncoils] = ctx
+        phi_b = np.zeros((nc_buf,), dtype=np.float32); phi_b[:ncoils] = phi_c
+        ax_b = np.zeros((nc_buf, 2), dtype=np.float32); ax_b[:ncoils] = ax_c
+        msk_b = np.zeros((nc_buf,), dtype=bool); msk_b[:ncoils] = True
+        base_b = _anchor(jnp.asarray(rc_p), jnp.asarray(zs_p), jnp.asarray(ax_b), jnp.asarray(phi_b), jnp.asarray(msk_b), jnp.float32(rq[0]), jnp.float32(rq[1]), jnp.int32(nfp), jnp.float32(cl["minor_radius_n"]))
         glob_c = scfm.make_global_cond(rq, cl["minor_radius_n"], int(nfp), int(ncoils), cl["max_elong"])
 
-        fn = _get_fn(int(K), int(nfp), int(ncoils), int(cl_fb["surf_xyz"].shape[0]))
-        z0 = jax.random.normal(jax.random.PRNGKey(int(seed)), (int(K), int(ncoils), scfm.LATENT_DIM), jnp.float32)
+        fn = _get_fn(int(K), int(nfp), nc_buf, int(cl_fb["surf_xyz"].shape[0]))
+        z0_act = jax.random.normal(jax.random.PRNGKey(int(seed)), (int(K), int(ncoils), scfm.LATENT_DIM), jnp.float32)
+        z0 = z0_act if nc_buf == int(ncoils) else jnp.zeros((int(K), nc_buf, scfm.LATENT_DIM), jnp.float32).at[:, :ncoils, :].set(z0_act)
         loc_k, fe_k = fn(
             jnp.asarray(cl["surf_feats"]), jnp.asarray(cl["surf_ze"]),
             jnp.asarray(cl_fb["surf_feats"]), jnp.asarray(cl_fb["surf_xyz"]), jnp.asarray(cl_fb["surf_nrm"]), jnp.asarray(cl_fb["surf_da"]), jnp.asarray(cl_fb["surf_ze"]),
-            jnp.asarray(ctx), jnp.asarray(phi_c), jnp.asarray(ax_c), jnp.asarray(msk_act),
-            jnp.int32(nfp), jnp.float32(cl["minor_radius_n"]), jnp.asarray(glob_c), base_act, jnp.asarray(rq, jnp.float32), z0,
+            jnp.asarray(ctx_b), jnp.asarray(phi_b), jnp.asarray(ax_b), jnp.asarray(msk_b),
+            jnp.int32(nfp), jnp.float32(cl["minor_radius_n"]), jnp.asarray(glob_c), base_b, jnp.asarray(rq, jnp.float32), z0,
         )
         loc_k.block_until_ready()
         dt_ms = (time.perf_counter() - t0) * 1000.0
@@ -781,8 +796,10 @@ def _eval_one_bet(bname: str, bckpt: Path) -> dict[str, Any]:
     cpu_ms = _time_bet_1core_cpu(bname, bckpt)
     pred_fn, samp_fn, _ = make_tournament_predictor(bname, bckpt)
     r_id = _eval_step0_suite(id_insts, pred_fn, f"{bname}/ID-60")
+    jax.clear_caches(); gc.collect()
     r_ood = _eval_step0_suite(ood_insts, pred_fn, f"{bname}/OOD-64")
     r_al = _eval_step0_suite(alien_insts, pred_fn, f"{bname}/Alien-3")
+    jax.clear_caches(); gc.collect()
 
     mb_order = sorted(range(len(mb_idx)), key=lambda idx: (int(mb_idx[idx]["nfp"]), int(mb_idx[idx]["ncoils"])))
     mb_gens: list[Any] = [None] * len(mb_idx)

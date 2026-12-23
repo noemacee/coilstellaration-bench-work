@@ -911,19 +911,24 @@ def make_amp_flow_predictor(
     mode_mean = jnp.asarray(ckpt["mode_mean"], jnp.float32)
     mode_std = jnp.asarray(ckpt["mode_std"], jnp.float32)
 
-    # Cache active-size (K, nfp, nc, n_fb_pts) JIT graphs so ZERO FLOPs are wasted on zero-padded coils/symmetries!
+    # On 1-core CPU: use exact active (nfp, nc) slicing for minimal FLOPs.
+    # On GPU multi-shape eval: pad to fixed NC_MAX=12 & fixed_nfp=None so only 2 XLA graphs compile (never hits vm.max_map_count)!
+    use_active_slice = (jax.default_backend() == "cpu")
     jit_cache: dict[tuple[int, int, int, int], Any] = {}
 
     def _get_fn(K: int, nfp_val: int, nc_val: int, n_fb_pts: int):
-        kc = (int(K), int(nfp_val), int(nc_val), int(n_fb_pts))
+        kc = (int(K), int(nfp_val) if use_active_slice else 0, int(nc_val), int(n_fb_pts))
         if kc in jit_cache:
             return jit_cache[kc]
-        # Never call global jax.clear_caches() mid-eval (it evicts DESC's compiled Biot-Savart kernels!).
         if len(jit_cache) >= 64:
             jit_cache.clear()
 
         phys_eval = af.make_amp_physics_engine(
-            p_bs=int(cfg["p_bs"]), p_geom=int(cfg["p_geom"]), kernel=str(cfg["bs_kernel"]), cfg=cfg, fixed_nfp=int(nfp_val)
+            p_bs=int(cfg["p_bs"]),
+            p_geom=int(cfg["p_geom"]),
+            kernel=str(cfg["bs_kernel"]),
+            cfg=cfg,
+            fixed_nfp=int(nfp_val) if use_active_slice else None,
         )
         lbfgs_fn = af.make_arm_b1_lbfgs_solver(phys_eval, mu_prox=float(cfg["mu_prox"]), n_steps=max(1, arm_iters)) if arm == "lbfgs" else None
         cggn_fn = af.make_arm_b2_cggn_solver(phys_eval, mu_prox=float(cfg["mu_prox"]), n_gn_steps=max(1, arm_iters), cg_iters=5) if arm == "cggn" else None
@@ -997,28 +1002,35 @@ def make_amp_flow_predictor(
             rq[2] = min(rq[2], 6.0)
             rq[3] = min(rq[3], 0.06)
         cl = scfm.extract_surface_cloud(r_cos, z_sin, nfp=int(nfp), sym=True, n_th=16, n_ze=16, minor_radius=minor_radius, canonical_arclength=True)
-        n_ze_fb = max(16, 2 * int(ncoils) + 4)
+        if use_active_slice:
+            n_ze_fb = max(16, 2 * int(ncoils) + 4)
+        else:
+            n_ze_fb = 16 if int(ncoils) <= 6 else (28 if int(ncoils) <= scfm.NC_MAX else 2 * int(ncoils) + 4)
         cl_fb = cl if n_ze_fb == 16 else scfm.extract_surface_cloud(r_cos, z_sin, nfp=int(nfp), sym=True, n_th=16, n_ze=n_ze_fb, minor_radius=minor_radius, canonical_arclength=True)
 
         ctx, phi_c, ax_c = scfm.extract_coil_local_context(
             r_cos, z_sin, nfp=int(nfp), ncoils=int(ncoils), axis_rz_fp=cl["axis_rz_fp"], minor_radius_n=cl["minor_radius_n"], R0=cl["R0"], reqs=rq
         )
-        # Use EXACT same `make_cinf_anchor_from_fourier_jax` used during training -> 0.000000 train/infer skew!
         rc_p, zs_p = af.pad_boundary_fourier(r_cos, z_sin, R0=cl["R0"])
-        msk_act = np.ones((int(ncoils),), dtype=bool)
-        base_act = _anchor_exact_train_fn(
-            jnp.asarray(rc_p), jnp.asarray(zs_p), jnp.asarray(ax_c), jnp.asarray(phi_c), jnp.asarray(msk_act),
+        nc_buf = int(ncoils) if use_active_slice else max(scfm.NC_MAX, int(ncoils))
+        ctx_b = np.zeros((nc_buf, ctx.shape[1]), dtype=np.float32); ctx_b[:ncoils] = ctx
+        phi_b = np.zeros((nc_buf,), dtype=np.float32); phi_b[:ncoils] = phi_c
+        ax_b = np.zeros((nc_buf, 2), dtype=np.float32); ax_b[:ncoils] = ax_c
+        msk_b = np.zeros((nc_buf,), dtype=bool); msk_b[:ncoils] = True
+        base_b = _anchor_exact_train_fn(
+            jnp.asarray(rc_p), jnp.asarray(zs_p), jnp.asarray(ax_b), jnp.asarray(phi_b), jnp.asarray(msk_b),
             jnp.float32(rq[0]), jnp.float32(rq[1]), jnp.int32(nfp), jnp.float32(cl["minor_radius_n"]),
         )
         glob_c = scfm.make_global_cond(rq, cl["minor_radius_n"], int(nfp), int(ncoils), cl["max_elong"])
 
-        fn = _get_fn(int(K), int(nfp), int(ncoils), int(cl_fb["surf_xyz"].shape[0]))
-        z0 = jax.random.normal(jax.random.PRNGKey(int(seed)), (int(K), int(ncoils), scfm.LATENT_DIM), jnp.float32)
+        fn = _get_fn(int(K), int(nfp), nc_buf, int(cl_fb["surf_xyz"].shape[0]))
+        z0_act = jax.random.normal(jax.random.PRNGKey(int(seed)), (int(K), int(ncoils), scfm.LATENT_DIM), jnp.float32)
+        z0 = z0_act if nc_buf == int(ncoils) else jnp.zeros((int(K), nc_buf, scfm.LATENT_DIM), jnp.float32).at[:, :ncoils, :].set(z0_act)
         loc_k, fe_fb_k = fn(
             jnp.asarray(cl["surf_feats"]), jnp.asarray(cl["surf_ze"]),
             jnp.asarray(cl_fb["surf_feats"]), jnp.asarray(cl_fb["surf_xyz"]), jnp.asarray(cl_fb["surf_nrm"]), jnp.asarray(cl_fb["surf_da"]), jnp.asarray(cl_fb["surf_ze"]),
-            jnp.asarray(ctx), jnp.asarray(phi_c), jnp.asarray(ax_c), jnp.asarray(msk_act),
-            jnp.int32(nfp), jnp.float32(cl["minor_radius_n"]), jnp.asarray(glob_c), base_act, jnp.asarray(rq, jnp.float32), z0,
+            jnp.asarray(ctx_b), jnp.asarray(phi_b), jnp.asarray(ax_b), jnp.asarray(msk_b),
+            jnp.int32(nfp), jnp.float32(cl["minor_radius_n"]), jnp.asarray(glob_c), base_b, jnp.asarray(rq, jnp.float32), z0,
         )
         loc_k.block_until_ready()
         dt_ms = (time.perf_counter() - t0) * 1000.0
@@ -1040,13 +1052,22 @@ def make_amp_flow_predictor(
 
 
 def _eval_step0_suite(instances: list[rb.BenchmarkInstance], predict_fn, tag: str) -> dict[str, Any]:
+    import gc
+    import jax
     from desc.equilibrium import Equilibrium
 
-    # Group by (nfp, ncoils) while preserving exact `seed = 1000 + orig_i`; keep DESC XLA cache hot!
-    order = sorted(range(len(instances)), key=lambda idx: (int(instances[idx].nfp), int(instances[idx].ncoils)))
+    # Group by (boundary Fourier shape, nfp, ncoils) so BOTH DESC and predictor stay hot; clear cache only once at midpoint if >=48 shapes!
+    order = sorted(
+        range(len(instances)),
+        key=lambda idx: (instances[idx].r_cos.shape, int(instances[idx].nfp), int(instances[idx].ncoils)),
+    )
     recs: list[dict[str, Any] | None] = [None] * len(instances)
     fe_ratios = []
-    for orig_i in order:
+    mid_k = len(order) // 2 if len(order) >= 48 else -1
+    for step_k, orig_i in enumerate(order):
+        if step_k == mid_k:
+            jax.clear_caches()
+            gc.collect()
         inst = instances[orig_i]
         dsurf = rb.build_desc_surface(inst.r_cos, inst.z_sin, nfp=inst.nfp, sym=inst.sym)
         eq = Equilibrium(surface=dsurf, check_orientation=False, ensure_nested=False)
@@ -1212,11 +1233,15 @@ def run_bet0_gatekeeper(args) -> int:
     ]
 
     def _eval_arm_in_proc(name: str, arm_t: str, fb_s: int, a_it: int) -> dict[str, Any]:
+        import gc
+        import jax
         print(f"\n--- Evaluating {name} ---", flush=True)
         pred_fn, samp_fn, _ = make_amp_flow_predictor(ckpt_p, n_steps=6, method="euler", fb_steps=fb_s, arm=arm_t, arm_iters=a_it)
         res_id = _eval_step0_suite(id_insts, pred_fn, f"{name}/ID-60")
+        jax.clear_caches(); gc.collect()
         res_ood = _eval_step0_suite(ood_insts, pred_fn, f"{name}/OOD-64")
         res_al = _eval_step0_suite(alien_insts, pred_fn, f"{name}/Alien-3")
+        jax.clear_caches(); gc.collect()
         mb_res = None
         if name in ("arm_A_phase1", f"arm_B1_lbfgs_{b1_eq_steps}", "arm_C_amp_m1", "arm_C_amp_m2"):
             from desc.equilibrium import Equilibrium
