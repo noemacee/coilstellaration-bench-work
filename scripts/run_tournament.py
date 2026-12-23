@@ -636,9 +636,8 @@ def make_tournament_predictor(bet_name: str, ckpt_path: Path):
         kc = (int(K), int(nfp_val), int(nc_val), int(n_fb_pts))
         if kc in jit_cache:
             return jit_cache[kc]
-        if len(jit_cache) >= 6:
+        if len(jit_cache) >= 64:
             jit_cache.clear()
-            jax.clear_caches()
         phys_eval = af.make_amp_physics_engine(p_bs=int(cfg["p_bs"]), p_geom=int(cfg["p_geom"]), kernel=str(cfg["bs_kernel"]), cfg=cfg, fixed_nfp=int(nfp_val))
         pcg_fn = af.make_learned_pcggn_solver(phys_eval, mu_prox=float(cfg["mu_prox"]), n_gn_steps=1, cg_iters=4) if bet_name.startswith("bet_b") else None
 
@@ -790,14 +789,9 @@ def _eval_one_bet(bname: str, bckpt: Path) -> dict[str, Any]:
     mb_refs: list[Any] = [None] * len(mb_idx)
     mb_nfps: list[int] = [0] * len(mb_idx)
     mb_as: list[float] = [0.0] * len(mb_idx)
-    prev_mb_topo = None
     for i_idx in mb_order:
         rec = mb_idx[i_idx]
         nf, nc, a_mb = int(rec["nfp"]), int(rec["ncoils"]), float(rec["minor_radius"])
-        if prev_mb_topo is not None and (nf, nc) != prev_mb_topo:
-            jax.clear_caches()
-            gc.collect()
-        prev_mb_topo = (nf, nc)
         p_ = f"mb_{rec['idx']:03d}"
         r_c, z_s = np.array(mb_d[f"{p_}_r_cos"], np.float64), np.array(mb_d[f"{p_}_z_sin"], np.float64)
         reqs_mb = np.array(mb_d[f"{p_}_reqs"], np.float64)
