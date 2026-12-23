@@ -179,6 +179,18 @@ class TestAmpFlowV3Primitives(unittest.TestCase):
         self.assertTrue(bool(jnp.all(jnp.isfinite(x_b1))))
         self.assertTrue(bool(jnp.all(jnp.isfinite(x_b2))))
 
+        # Verify Tournament Bet B (Learned PCG-GN), Bet C (Late-Activation), Bet D (1-Pass MM CoilTok-M) primitives!
+        p_pcg = af.init_pcggn_precond_params(jax.random.PRNGKey(2), d_hid=32)
+        pcg_s = af.make_learned_pcggn_solver(eng_dip, n_gn_steps=1, cg_iters=2)
+        x_pcg = pcg_s(p_pcg, jnp.zeros_like(base_j), base_j, mean_j, std_j, jnp.asarray(ctx_p), jnp.asarray(ax_p), jnp.asarray(phi_p), jnp.asarray(msk), jnp.int32(4), jnp.asarray(cl["surf_xyz"]), jnp.asarray(cl["surf_nrm"]), jnp.asarray(cl["surf_da"]), jnp.float32(cl["minor_radius_n"]), glob, reqs_t)
+        self.assertTrue(bool(jnp.all(jnp.isfinite(x_pcg))))
+
+        z0_k = jax.random.normal(jax.random.PRNGKey(3), (2, scfm.NC_MAX, scfm.LATENT_DIM), jnp.float32)
+        x_la, _ = af.sample_late_activation_ode(p_gen, p_gen, jnp.asarray(cl["surf_feats"]), jnp.asarray(cl["surf_ze"]), jnp.asarray(ctx_p), jnp.asarray(phi_p), jnp.asarray(msk), jnp.int32(4), glob, z0_k, cfg, t_cut=0.65, n_early=2, n_late=1)
+        x_1p, _ = af.predict_1pass_multimodal_gen(p_gen, jnp.asarray(cl["surf_feats"]), jnp.asarray(cl["surf_ze"]), jnp.asarray(ctx_p), jnp.asarray(phi_p), jnp.asarray(msk), jnp.int32(4), glob, z0_k, cfg)
+        self.assertTrue(bool(jnp.all(jnp.isfinite(x_la))))
+        self.assertTrue(bool(jnp.all(jnp.isfinite(x_1p))))
+
 
 if __name__ == "__main__":
     unittest.main()

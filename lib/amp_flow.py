@@ -1400,6 +1400,201 @@ def make_arm_b2_cggn_solver(phys_eval, mu_prox: float = 0.02, n_gn_steps: int = 
 
 
 # =============================================================================
+# 4B. Tournament Bets B (Learned PCG-GN), C (Late-Activation), D (1-Pass MM CoilTok-M)
+# =============================================================================
+
+
+def init_pcggn_precond_params(key, d_hid: int = 128) -> dict[str, Any]:
+    """Bet B: Lightweight (~0.05M) per-coil learned diagonal metric preconditioner for matrix-free PCG-GN."""
+    import jax
+    import jax.numpy as jnp
+
+    k1, k2, k3 = jax.random.split(key, 3)
+    d_in = scfm.LATENT_DIM + scfm.D_COIL_CTX + D_FB_COIL + scfm.D_GLOB
+    return {
+        "w1": scfm._glorot(k1, (d_in, d_hid)),
+        "b1": jnp.zeros(d_hid, jnp.float32),
+        "w2": scfm._glorot(k2, (d_hid, d_hid)),
+        "b2": jnp.zeros(d_hid, jnp.float32),
+        "w3": jnp.zeros((d_hid, scfm.LATENT_DIM), jnp.float32),  # Zero-init -> P == 1.0 identity at step 0!
+        "b3": jnp.zeros(scfm.LATENT_DIM, jnp.float32),
+        "log_damp": jnp.float32(-2.2),  # softplus(-2.2) ~ 0.105 damping
+    }
+
+
+def predict_pcggn_precond(pcg_params: dict[str, Any], x_std, coil_ctx, f_coil, glob_cond, mask_c):
+    """Predict positive diagonal preconditioner P (..., NC, 46) in [0.16, 6.0] + damping scalar."""
+    import jax
+    import jax.numpy as jnp
+
+    g_b = jnp.broadcast_to(glob_cond[..., None, :], x_std.shape[:-1] + (scfm.D_GLOB,))
+    inp = jnp.concatenate([x_std, coil_ctx, f_coil, g_b], axis=-1)
+    h = jax.nn.silu(inp @ pcg_params["w1"] + pcg_params["b1"])
+    h = jax.nn.silu(h @ pcg_params["w2"] + pcg_params["b2"])
+    raw = h @ pcg_params["w3"] + pcg_params["b3"]
+    P = jnp.exp(1.8 * jnp.tanh(raw))
+    P = jnp.where(mask_c[..., None], P, 0.0)
+    damp = jax.nn.softplus(pcg_params["log_damp"]) + 1e-3
+    return P, damp
+
+
+def make_learned_pcggn_solver(phys_eval, mu_prox: float = 0.02, n_gn_steps: int = 1, cg_iters: int = 4):
+    """Bet B: Learned Diagonal-Preconditioned Matrix-Free CG-GN ((P J^T J P + lam I) y = -P J^T r)."""
+    import jax
+    import jax.numpy as jnp
+
+    def solve(pcg_params, x0, base_loc, mode_mean, mode_std, coil_ctx, ax_c, phi_c, mask_c, nfp, s_xyz, s_nrm, s_da, a_n, glob_c, reqs):
+        m_f = mask_c.astype(jnp.float32)[:, None]
+        sq_mu = jnp.sqrt(jnp.float32(mu_prox))
+
+        def res_fn(x):
+            loc = base_loc + x * mode_std[None, :] + mode_mean[None, :]
+            out = phys_eval(loc, ax_c, phi_c, mask_c, nfp, s_xyz, s_nrm, s_da, a_n, reqs)
+            return jnp.concatenate([out["res_vec"], (sq_mu * m_f * (x - x0)).reshape(-1)], axis=0)
+
+        def gn_step(x_cur, _):
+            loc_c = base_loc + x_cur * mode_std[None, :] + mode_mean[None, :]
+            ev_c = phys_eval(jax.lax.stop_gradient(loc_c), ax_c, phi_c, mask_c, nfp, s_xyz, s_nrm, s_da, a_n, reqs)
+            P, damp = predict_pcggn_precond(pcg_params, jax.lax.stop_gradient(x_cur), coil_ctx, jax.lax.stop_gradient(ev_c["f_coil"]), glob_c, mask_c)
+
+            r0, vjp_fn = jax.vjp(res_fn, x_cur)
+            f0 = jnp.sum(r0 * r0)
+            b = -P * (vjp_fn(r0)[0] * m_f)
+            b = jnp.where(jnp.isfinite(b), b, 0.0)
+
+            def matvec(y):
+                Py = P * y * m_f
+                _, jv = jax.jvp(res_fn, (x_cur,), (Py,))
+                jtj_py = vjp_fn(jv)[0] * m_f
+                return P * jtj_py + damp * (y * m_f)
+
+            y0 = jnp.zeros_like(x_cur)
+            rc0 = b
+            dc0 = rc0
+            rr0 = jnp.sum(rc0 * rc0)
+
+            def cg_body(carry, _i):
+                y, rc, dc, rr = carry
+                Ap = matvec(dc)
+                dAp = jnp.sum(dc * Ap)
+                alpha = jnp.where(dAp > 1e-10, rr / (dAp + 1e-12), 0.0)
+                y_n = y + alpha * dc
+                rc_n = rc - alpha * Ap
+                rr_n = jnp.sum(rc_n * rc_n)
+                beta = jnp.where(rr > 1e-12, rr_n / (rr + 1e-12), 0.0)
+                dc_n = rc_n + beta * dc
+                return (y_n, rc_n, dc_n, rr_n), None
+
+            (y_sol, _, _, _), _ = jax.lax.scan(cg_body, (y0, rc0, dc0, rr0), jnp.arange(cg_iters))
+            step_p = jnp.where(jnp.isfinite(P * y_sol), P * y_sol, 0.0) * m_f
+            pn = jnp.sqrt(jnp.sum(step_p * step_p) + 1e-12)
+            step_p = step_p * jnp.minimum(1.0, 2.0 / pn)
+
+            x1 = (x_cur + step_p) * m_f
+            f1 = jnp.sum(res_fn(x1) ** 2)
+            x2 = (x_cur + 0.35 * step_p) * m_f
+            f2 = jnp.sum(res_fn(x2) ** 2)
+            x_best = jnp.where(f1 <= f2, x1, x2)
+            f_best = jnp.minimum(f1, f2)
+            return jnp.where(f_best < f0, x_best, x_cur), None
+
+        x_fin, _ = jax.lax.scan(gn_step, x0 * m_f, jnp.arange(n_gn_steps))
+        return x_fin * m_f
+
+    return solve
+
+
+def sample_late_activation_ode(
+    params_early: dict[str, Any],
+    params_late: dict[str, Any],
+    surf_feats,
+    surf_ze,
+    coil_ctx,
+    phi_c,
+    mask_c,
+    nfp,
+    glob_cond,
+    z0,
+    cfg: dict[str, Any],
+    t_cut: float = 0.65,
+    n_early: int = 4,
+    n_late: int = 2,
+):
+    """Bet C: Freeze early layout ODE (t in [0, t_cut]), differentiate ONLY late refinement (t in [t_cut, 1])."""
+    import jax
+    import jax.numpy as jnp
+
+    K = z0.shape[0]
+    sh_e1, cd_e1 = scfm.encode_surface(params_early, surf_feats, glob_cond, cfg)
+    kv_e1 = scfm.precompute_ca_kv(params_early, sh_e1, cfg)
+    kv_e = [(jnp.broadcast_to(kc[None], (K,) + kc.shape), jnp.broadcast_to(vc[None], (K,) + vc.shape)) for kc, vc in kv_e1]
+    sh_e = jnp.broadcast_to(sh_e1[None], (K,) + sh_e1.shape)
+    cd_e = jnp.broadcast_to(cd_e1[None], (K,) + cd_e1.shape)
+
+    sze_k = jnp.broadcast_to(surf_ze[None], (K,) + surf_ze.shape)
+    ctx_k = jnp.broadcast_to(coil_ctx[None], (K,) + coil_ctx.shape)
+    phi_k = jnp.broadcast_to(phi_c[None], (K,) + phi_c.shape)
+    msk_k = jnp.broadcast_to(mask_c[None], (K,) + mask_c.shape)
+    nfp_k = jnp.full((K,), nfp, dtype=jnp.int32)
+
+    dt_e = jnp.float32(t_cut / float(n_early))
+
+    def _step_e(x, i):
+        t_k = jnp.full((K,), jnp.float32(i) * dt_e, dtype=jnp.float32)
+        v = scfm.predict_velocity(params_early, sh_e, sze_k, cd_e, x, t_k, ctx_k, phi_k, msk_k, nfp_k, cfg, ca_kv_cache=kv_e)
+        return (x + dt_e * v) * msk_k[:, :, None], None
+
+    x_mid, _ = jax.lax.scan(_step_e, z0 * msk_k[:, :, None], jnp.arange(n_early))
+    x_mid = jax.lax.stop_gradient(x_mid)
+
+    # Late refinement steps (t in [t_cut, 1.0]) using trainable params_late!
+    sh_l1, cd_l1 = scfm.encode_surface(params_late, surf_feats, glob_cond, cfg)
+    kv_l1 = scfm.precompute_ca_kv(params_late, sh_l1, cfg)
+    kv_l = [(jnp.broadcast_to(kc[None], (K,) + kc.shape), jnp.broadcast_to(vc[None], (K,) + vc.shape)) for kc, vc in kv_l1]
+    sh_l = jnp.broadcast_to(sh_l1[None], (K,) + sh_l1.shape)
+    cd_l = jnp.broadcast_to(cd_l1[None], (K,) + cd_l1.shape)
+    dt_l = jnp.float32((1.0 - t_cut) / float(n_late))
+
+    def _step_l(x, i):
+        t_k = jnp.full((K,), jnp.float32(t_cut) + jnp.float32(i) * dt_l, dtype=jnp.float32)
+        v = scfm.predict_velocity(params_late, sh_l, sze_k, cd_l, x, t_k, ctx_k, phi_k, msk_k, nfp_k, cfg, ca_kv_cache=kv_l)
+        return (x + dt_l * v) * msk_k[:, :, None], None
+
+    x_fin, _ = jax.lax.scan(_step_l, x_mid, jnp.arange(n_late))
+    return x_fin * msk_k[:, :, None], sh_l1
+
+
+def predict_1pass_multimodal_gen(
+    params_1pass: dict[str, Any],
+    surf_feats,
+    surf_ze,
+    coil_ctx,
+    phi_c,
+    mask_c,
+    nfp,
+    glob_cond,
+    z0,
+    cfg: dict[str, Any],
+):
+    """Bet D (3D Multi-Modal CoilTok-M): 1-pass z0-conditioned Surface-Cloud generator (1 NFE -> <6 ms CPU!)."""
+    import jax.numpy as jnp
+
+    K = z0.shape[0]
+    sh_1, cd_1 = scfm.encode_surface(params_1pass, surf_feats, glob_cond, cfg)
+    sh = jnp.broadcast_to(sh_1[None], (K,) + sh_1.shape)
+    cd = jnp.broadcast_to(cd_1[None], (K,) + cd_1.shape)
+    sze_k = jnp.broadcast_to(surf_ze[None], (K,) + surf_ze.shape)
+    ctx_k = jnp.broadcast_to(coil_ctx[None], (K,) + coil_ctx.shape)
+    phi_k = jnp.broadcast_to(phi_c[None], (K,) + phi_c.shape)
+    msk_k = jnp.broadcast_to(mask_c[None], (K,) + mask_c.shape)
+    nfp_k = jnp.full((K,), nfp, dtype=jnp.int32)
+    t0 = jnp.zeros((K,), dtype=jnp.float32)
+    z0_m = z0 * msk_k[:, :, None]
+    v0 = scfm.predict_velocity(params_1pass, sh, sze_k, cd, z0_m, t0, ctx_k, phi_k, msk_k, nfp_k, cfg)
+    return (z0_m + v0) * msk_k[:, :, None], sh_1
+
+
+# =============================================================================
 # 5. Offline Discrete-Contour REGCOIL Feasibility Certification & Dual Anti-Leakage
 # =============================================================================
 
