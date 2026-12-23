@@ -78,7 +78,11 @@ def _write_summary_report(out_md: Path, lock_p: Path, bet0_p: Path, bet1_eval_p:
             lines.append(f"## {title}")
             lines.append(f"- **ID-60:** `s0 strict={id_s0['strict']:.3f}, phys={id_s0['physically_valid_strict']:.3f}, mean={id_s0['mean_score']:.3f}` | `s40 phys={id_s40['physically_valid_strict']:.3f}, mean={id_s40['mean_score']:.3f}`")
             lines.append(f"- **OOD-64:** `s0 strict={ood_s0['strict']:.3f}, phys={ood_s0['physically_valid_strict']:.3f}, mean={ood_s0['mean_score']:.3f}` | `s40 phys={ood_s40['physically_valid_strict']:.3f}, mean={ood_s40['mean_score']:.3f}`")
-            lines.append(f"- **Holdout-30 (K=16):** `cov@0.35a={mb['basin_coverage_0.35a']:.3f}, cov@0.50a={mb['basin_coverage_0.50a']:.3f}, Recall={mb['mode_recall_mean_over_a']:.3f}a, valid={mb['n_valid_shapes']}/30`")
+            cov35 = mb["basin_coverage_unconditional"].get("cov@0.35a", 0.0)
+            cov50 = mb["basin_coverage_unconditional"].get("cov@0.50a", 0.0)
+            rec_m = mb.get("recall_chamfer_over_a_mean")
+            rec_s = f"{rec_m:.3f}a" if rec_m is not None else "None"
+            lines.append(f"- **Holdout-30 (K=16):** `cov@0.35a={cov35:.3f}, cov@0.50a={cov50:.3f}, Recall={rec_s}, valid={mb['n_shapes_with_ge1_valid']}/30`")
             lines.append(f"- **1-Core CPU ms:** `euler_4={ev['cpu_1core_ms_euler4']:.1f} ms`, `euler_6={ev['cpu_1core_ms_euler6']:.1f} ms` | `trigger_reflow={ev['bet2_trigger_reflow']}`")
             lines.append("```json\n" + json.dumps(ev["bet2_step_sweep"], indent=2) + "\n```\n")
 

@@ -1083,11 +1083,11 @@ def _eval_step0_suite(instances: list[rb.BenchmarkInstance], predict_fn, tag: st
 def _build_alien_triad() -> list[rb.BenchmarkInstance]:
     """Exact alien triad from Professor Bet-0 Gatekeeper: ITER_nc9, HSX_nc12, W7X_cp=1.2a."""
     from desc.examples import get as desc_get
-    from scripts.probe_envelope_limits import _make_iter_tokamak
+    from scripts.probe_envelope_limits import _make_iter_like_tokamak
 
     triad = []
     # 1. ITER_nc9
-    rc_it, zs_it = _make_iter_tokamak()
+    rc_it, zs_it = _make_iter_like_tokamak()
     _, a_it, _ = scfm.compute_minor_radius_from_rz(rc_it, zs_it, 1)
     triad.append(
         rb.BenchmarkInstance("alien_ITER_nc9", "alien", "synthetic", 1, 9, True, rc_it, zs_it, a_it, np.array([0.20, 0.55, 4.0, 0.02], np.float64), {})
@@ -1229,7 +1229,10 @@ def run_bet0_gatekeeper(args) -> int:
                     gens_i.append({"strict": ev["strict"], "physically_valid_strict": phys_ok, "pts_unique": pts_k})
                 mb_gens.append(gens_i); mb_refs.append(refs_i); mb_nfps.append(nf); mb_as.append(a_mb)
             mb_res = rb.compute_mode_recall_precision(mb_gens, mb_refs, nfps=mb_nfps, minor_radii=mb_as, n_arclength_pts=96)
-            print(f"  [{name}/Holdout-30] cov@0.35a={mb_res['basin_coverage_0.35a']:.3f} cov@0.50a={mb_res['basin_coverage_0.50a']:.3f} valid={mb_res['n_valid_shapes']}/30", flush=True)
+            cov35_m = float(mb_res["basin_coverage_unconditional"].get("cov@0.35a", 0.0))
+            cov50_m = float(mb_res["basin_coverage_unconditional"].get("cov@0.50a", 0.0))
+            n_val_m = int(mb_res["n_shapes_with_ge1_valid"])
+            print(f"  [{name}/Holdout-30] cov@0.35a={cov35_m:.3f} cov@0.50a={cov50_m:.3f} valid={n_val_m}/30", flush=True)
         arm_results[name] = {"id_60": res_id, "ood_64": res_ood, "alien_3": res_al, "holdout_30": mb_res}
 
     # 3. Enforce exact Professor KILL Criteria!
@@ -1250,9 +1253,9 @@ def run_bet0_gatekeeper(args) -> int:
     b2_ok = bool((c_ood_m0 >= b2_ood_m0 - 0.02 and cpu_ratio_b2 <= 0.45) or (c_ood_m0 > b2_ood_m0 and c_ood_p0 >= b2_ood_p0))
     gate2_pass = bool(beats_b1_ood and b2_ok)
 
-    c_cov50 = float(c2["holdout_30"]["basin_coverage_0.50a"])
-    c_cov35 = float(c2["holdout_30"]["basin_coverage_0.35a"])
-    b1_cov50 = float(b1["holdout_30"]["basin_coverage_0.50a"])
+    c_cov50 = float(c2["holdout_30"]["basin_coverage_unconditional"].get("cov@0.50a", 0.0))
+    c_cov35 = float(c2["holdout_30"]["basin_coverage_unconditional"].get("cov@0.35a", 0.0))
+    b1_cov50 = float(b1["holdout_30"]["basin_coverage_unconditional"].get("cov@0.50a", 0.0))
     gate3_pass = bool((c_cov50 >= 0.45) and (c_cov35 >= 0.24) and (c_cov50 >= b1_cov50 - 0.05))
 
     overall_pass = bool(gate1_pass and gate2_pass and gate3_pass)
@@ -1316,10 +1319,10 @@ def run_eval_v11(args) -> int:
     # 2. Envelope Cliff Audit (headline thick-blanket W7-X + dense HSX nc=12 + compact ITER nc=9 + extreme A)
     print("\n[Eval v1.1 4b/5] Envelope Cliff Audit (W7-X cp=0.7..1.6a, HSX nc=12, ITER nc=6/9)...", flush=True)
     from desc.examples import get as desc_get
-    from scripts.probe_envelope_limits import _make_iter_tokamak, _make_rotating_ellipse_stellarator
+    from scripts.probe_envelope_limits import _make_iter_like_tokamak, _make_rotating_ellipse_stellarator
     eq_w7 = desc_get("W7-X"); rc_w7, zs_w7 = rb.desc_surface_to_fourier(eq_w7.surface); a_w7 = float(eq_w7.compute("a")["a"])
     eq_hsx = desc_get("HSX"); rc_hsx, zs_hsx = rb.desc_surface_to_fourier(eq_hsx.surface); a_hsx = float(eq_hsx.compute("a")["a"])
-    rc_it, zs_it = _make_iter_tokamak(); _, a_it, _ = scfm.compute_minor_radius_from_rz(rc_it, zs_it, 1)
+    rc_it, zs_it = _make_iter_like_tokamak(); _, a_it, _ = scfm.compute_minor_radius_from_rz(rc_it, zs_it, 1)
     rc_a25, zs_a25 = _make_rotating_ellipse_stellarator(nfp=3, aspect_ratio=25.0); _, a_a25, _ = scfm.compute_minor_radius_from_rz(rc_a25, zs_a25, 3)
     cliff_insts = [
         rb.BenchmarkInstance("W7X_cp_0.7a", "cliff", "desc", 5, 5, True, rc_w7, zs_w7, a_w7, np.array([0.35, 0.70, 4.0, 0.02]), {}),
