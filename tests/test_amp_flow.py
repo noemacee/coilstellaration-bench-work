@@ -141,6 +141,15 @@ class TestAmpFlowV3Primitives(unittest.TestCase):
             jnp.float32(0.30), jnp.float32(0.65), jnp.int32(4), jnp.float32(cl["minor_radius_n"])
         )
         self.assertTrue(bool(jnp.all(jnp.isfinite(base_j))))
+        # Verify exact poloidal phase gauge (U_{sin 1} == 0, U_{cos 1} > 0) matching coils_to_canonical_local!
+        self.assertLess(float(jnp.max(jnp.abs(base_j[:nc, scfm.COIL_ORDER - 1]))), 1e-4)
+        self.assertGreater(float(jnp.min(base_j[:nc, scfm.COIL_ORDER + 1])), 0.5)
+        # Verify exact Gauss linking |Lk(C_ref, axis)| == 1!
+        from eval import research_bench as rb
+        cx_a, cy_a, cz_a, _ = scfm.local_to_desc_coils(np.asarray(base_j[:nc]), ax_c, phi_c, cl["minor_radius_n"], R0=cl["R0"], use_current_simplex=True)
+        pts_a, _, _, _ = rb.eval_fourier_coils(cx_a, cy_a, cz_a, n_pts=64)
+        ax_xyz = rb.extract_interior_axis_xyz(rc, zs, nfp=4, sym=True)
+        self.assertTrue(rb.check_coilset_linking_gates(pts_a, ax_xyz, nfp=4, sym=True)["linking_passed"])
 
         # Dipole vs HH chunked Biot-Savart agreement + dead-zone hinge = 0 when targets ultra-loose
         eng_dip = af.make_amp_physics_engine(p_bs=64, p_geom=32, kernel="dipole", cfg=cfg)

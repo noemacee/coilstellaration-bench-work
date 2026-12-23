@@ -516,9 +516,73 @@ def build_ood_cert(args) -> int:
     return 0
 
 
+def recompute_sidecar_stats(args) -> int:
+    """Fast (~15s GPU) recomputation of `cinf_mode_mean` & `cinf_mode_std` on an existing sidecar."""
+    import jax
+    import jax.numpy as jnp
+
+    t0 = time.time()
+    joint_p = Path(args.joint_dataset)
+    sidecar_p = Path(args.out)
+    print(f"[Sidecar Stats] Updating cinf_mode_mean/std inside {sidecar_p}...", flush=True)
+    d = np.load(joint_p, allow_pickle=False)
+    sd = dict(np.load(sidecar_p, allow_pickle=False))
+
+    loc_all = np.asarray(d["loc_all"], dtype=np.float32)
+    axc_all = np.asarray(d["axc_all"], dtype=np.float32)
+    phi_all = np.asarray(d["phi_all"], dtype=np.float32)
+    nc_all = np.asarray(d["nc_all"], dtype=np.int32)
+    nfp_all = np.asarray(d["nfp_all"], dtype=np.int32)
+    bdy_all = np.asarray(d["bdy_all"], dtype=np.int32)
+    ach_reqs = np.asarray(d["ach_reqs"], dtype=np.float32)
+    val_np = np.asarray(d["row_is_val"], dtype=bool)
+    a_n_u = np.asarray(d["a_n_u"], dtype=np.float32)
+    bdy_rc_u = np.asarray(sd["bdy_rc_u"], dtype=np.float32)
+    bdy_zs_u = np.asarray(sd["bdy_zs_u"], dtype=np.float32)
+
+    tr_rows = np.nonzero(~val_np)[0][::8]
+    idx_nc_j = jnp.arange(scfm.NC_MAX, dtype=jnp.int32)[None, :]
+
+    @jax.jit
+    def _batch_anchor(rc_b, zs_b, ax_b, phi_b, nc_b, req_cc_b, req_cp_b, nfp_b, a_b):
+        msk_b = idx_nc_j < nc_b[:, None]
+        return jax.vmap(af.make_cinf_anchor_from_fourier_jax)(
+            rc_b, zs_b, ax_b, phi_b, msk_b, req_cc_b, req_cp_b, nfp_b, a_b
+        )
+
+    res_list = []
+    for i0 in range(0, len(tr_rows), 256):
+        sub = tr_rows[i0 : i0 + 256]
+        bi = bdy_all[sub]
+        anc = np.asarray(
+            _batch_anchor(
+                jnp.asarray(bdy_rc_u[bi]), jnp.asarray(bdy_zs_u[bi]),
+                jnp.asarray(axc_all[sub]), jnp.asarray(phi_all[sub]),
+                jnp.asarray(nc_all[sub]), jnp.asarray(ach_reqs[sub, 0]), jnp.asarray(ach_reqs[sub, 1]),
+                jnp.asarray(nfp_all[sub]), jnp.asarray(a_n_u[bi]),
+            ),
+            dtype=np.float32,
+        )
+        for j_i, r_i in enumerate(sub):
+            nc_k = int(nc_all[r_i])
+            res_list.append(loc_all[r_i, :nc_k] - anc[j_i, :nc_k])
+    res_cat = np.concatenate(res_list, axis=0).astype(np.float64)
+    sd["cinf_mode_mean"] = np.mean(res_cat, axis=0).astype(np.float32)
+    sd["cinf_mode_std"] = np.maximum(np.std(res_cat, axis=0), 0.025).astype(np.float32)
+    tmp_p = sidecar_p.with_name(sidecar_p.stem + "_tmp.npz")
+    np.savez(tmp_p, **sd)
+    os.replace(tmp_p, sidecar_p)
+    print(
+        f"[Sidecar Stats DONE] Updated {sidecar_p} in {time.time()-t0:.1f}s | "
+        f"mode_std min/med/max={sd['cinf_mode_std'].min():.3f}/{np.median(sd['cinf_mode_std']):.3f}/{sd['cinf_mode_std'].max():.3f}",
+        flush=True,
+    )
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build AMP-Flow v3 data sidecar or certified OOD pool")
-    parser.add_argument("--mode", choices=("sidecar", "ood_cert"), required=True)
+    parser.add_argument("--mode", choices=("sidecar", "recompute_stats", "ood_cert"), required=True)
     parser.add_argument("--joint-dataset", type=str, default=str(paths.DATA_CACHE_DIR / "joint_cs_quasr_train.npz"))
     parser.add_argument("--sidecar", type=str, default=str(paths.DATA_CACHE_DIR / "amp_flow_v3_sidecar.npz"))
     parser.add_argument("--out", type=str, required=True)
@@ -529,6 +593,8 @@ def main() -> int:
     args = parser.parse_args()
     if args.mode == "sidecar":
         return build_sidecar(args)
+    if args.mode == "recompute_stats":
+        return recompute_sidecar_stats(args)
     return build_ood_cert(args)
 
 
