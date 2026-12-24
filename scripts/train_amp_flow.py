@@ -1051,23 +1051,29 @@ def make_amp_flow_predictor(
     return predict_best, sample_coilsets, cfg
 
 
-def _eval_step0_suite(instances: list[rb.BenchmarkInstance], predict_fn, tag: str, seed_offset: int = 0) -> dict[str, Any]:
+def _eval_step0_suite(
+    instances: list[rb.BenchmarkInstance],
+    predict_fn,
+    tag: str,
+    seed_offset: int = 0,
+    orig_indices: list[int] | None = None,
+) -> dict[str, Any]:
     from desc.equilibrium import Equilibrium
 
     # Group by (boundary Fourier shape, nfp, ncoils) so DESC & predictor stay 100% hot with ZERO recompilation!
-    # NEVER call jax.clear_caches() mid-process (XLA/LLVM does not unmap old code sections -> doubles vm.max_map_count!).
     order = sorted(
         range(len(instances)),
         key=lambda idx: (instances[idx].r_cos.shape, int(instances[idx].nfp), int(instances[idx].ncoils)),
     )
     recs: list[dict[str, Any] | None] = [None] * len(instances)
     fe_ratios = []
-    for orig_i in order:
-        inst = instances[orig_i]
+    for loc_i in order:
+        inst = instances[loc_i]
+        true_i = int(orig_indices[loc_i]) if orig_indices is not None else (int(seed_offset) + int(loc_i))
         dsurf = rb.build_desc_surface(inst.r_cos, inst.z_sin, nfp=inst.nfp, sym=inst.sym)
         eq = Equilibrium(surface=dsurf, check_orientation=False, ensure_nested=False)
         ax_xyz = rb.extract_magnetic_axis_xyz(eq)
-        (cx, cy, cz, cur), info = predict_fn(inst.r_cos, inst.z_sin, inst.reqs, inst.nfp, inst.ncoils, seed=1000 + seed_offset + orig_i, minor_radius=inst.minor_radius)
+        (cx, cy, cz, cur), info = predict_fn(inst.r_cos, inst.z_sin, inst.reqs, inst.nfp, inst.ncoils, seed=1000 + true_i, minor_radius=inst.minor_radius)
         ev = rb.evaluate_coilset_desc_full(
             eq=eq, cx=cx, cy=cy, cz=cz, currents=cur, reqs=inst.reqs,
             nfp=inst.nfp, sym=inst.sym, surf_m=80, surf_n=80, coil_n=200,
@@ -1076,7 +1082,8 @@ def _eval_step0_suite(instances: list[rb.BenchmarkInstance], predict_fn, tag: st
         )
         if info.get("fe_fb", 0.0) > 1e-5:
             fe_ratios.append(float(ev["max_normalized_field_error"]) / float(info["fe_fb"]))
-        recs[orig_i] = {
+        recs[loc_i] = {
+            "orig_i": true_i,
             "id": inst.instance_id,
             "strict": bool(ev["strict"]),
             "phys": bool(ev["physically_valid_strict"]),
@@ -1242,10 +1249,11 @@ def run_bet0_gatekeeper(args) -> int:
             return _eval_step0_suite(id_insts, pred_fn, f"{name}/ID-60")
         if suite_key == "ood_64":
             return _eval_step0_suite(ood_insts, pred_fn, f"{name}/OOD-64")
-        if suite_key == "ood_64_a":
-            return _eval_step0_suite(ood_insts[:32], pred_fn, f"{name}/OOD-64[0:32]")
-        if suite_key == "ood_64_b":
-            return _eval_step0_suite(ood_insts[32:], pred_fn, f"{name}/OOD-64[32:64]", seed_offset=32)
+        if suite_key.startswith("ood_q"):
+            qi = int(suite_key[-1])
+            ood_ord = sorted(range(len(ood_insts)), key=lambda idx: (ood_insts[idx].r_cos.shape, int(ood_insts[idx].nfp), int(ood_insts[idx].ncoils)))
+            sub_idx = ood_ord[qi * 16 : (qi + 1) * 16]
+            return _eval_step0_suite([ood_insts[k] for k in sub_idx], pred_fn, f"{name}/OOD-q{qi}", orig_indices=sub_idx)
         if suite_key == "alien_3":
             return _eval_step0_suite(alien_insts, pred_fn, f"{name}/Alien-3")
         if suite_key == "holdout_30":
@@ -1313,7 +1321,7 @@ def run_bet0_gatekeeper(args) -> int:
             continue
         print(f"\n--- Evaluating {name} ---", flush=True)
         want_ho = name in ("arm_A_phase1", f"arm_B1_lbfgs_{b1_eq_steps}", "arm_C_amp_m1", "arm_C_amp_m2")
-        suites = ["id_60", "ood_64_a", "ood_64_b", "alien_3"] + (["holdout_30"] if want_ho else [])
+        suites = ["id_60", "ood_q0", "ood_q1", "ood_q2", "ood_q3", "alien_3"] + (["holdout_30"] if want_ho else [])
         arm_d: dict[str, Any] = {"holdout_30": None}
         for sk in suites:
             sp = out_dir / f"bet0_arm_{name}_{sk}.json"
@@ -1330,9 +1338,9 @@ def run_bet0_gatekeeper(args) -> int:
             if proc.returncode != 0 or not sp.exists():
                 raise RuntimeError(f"Gatekeeper arm {name}/{sk} failed (rc={proc.returncode})")
             arm_d[sk] = json.loads(sp.read_text(encoding="utf-8"))
-        # Merge ood_64_a + ood_64_b -> exact ood_64 summary!
-        oa, ob = arm_d.pop("ood_64_a"), arm_d.pop("ood_64_b")
-        recs_ood = oa["per_instance"] + ob["per_instance"]
+        # Merge sorted 4x16 OOD chunks back into exact original index order!
+        qs = [arm_d.pop(f"ood_q{qi}") for qi in range(4)]
+        recs_ood = sorted([r for q in qs for r in q["per_instance"]], key=lambda r: int(r.get("orig_i", 0)))
         arm_d["ood_64"] = {
             "n": len(recs_ood),
             "strict": float(np.mean([r["strict"] for r in recs_ood])),
@@ -1342,7 +1350,7 @@ def run_bet0_gatekeeper(args) -> int:
             "si_rate": float(np.mean([r["si"] for r in recs_ood])),
             "lk_rate": float(np.mean([r["lk"] for r in recs_ood])),
             "init_ms_median": float(np.median([r["init_ms"] for r in recs_ood])),
-            "fe_80x80_over_fb_median": oa.get("fe_80x80_over_fb_median"),
+            "fe_80x80_over_fb_median": qs[0].get("fe_80x80_over_fb_median"),
             "per_instance": recs_ood,
         }
         print(
