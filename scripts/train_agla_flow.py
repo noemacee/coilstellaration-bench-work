@@ -850,7 +850,7 @@ def _eval_agla_suite_proc(args) -> int:
             s_idx = id_map[inst.instance_id] if inst.instance_id in id_map else ood_map[inst.instance_id]
             (cx0, cy0, cz0, cur0), info = pred_fn(inst.r_cos, inst.z_sin, inst.reqs, inst.nfp, inst.ncoils, seed=1000 + s_idx, minor_radius=inst.minor_radius)
             merged[inst.instance_id] = {"cx": cx0, "cy": cy0, "cz": cz0, "cur": cur0, "init_ms": float(info["init_ms"])}
-        sims_out, desc_out = eval_tier_b_single_method(subset, merged, with_simsopt=True, with_desc=bool(args.with_desc), desc_maxiter=int(args.desc_maxiter))
+        sims_out, desc_out = eval_tier_b_single_method(subset, merged, do_simsopt=True, do_desc=bool(args.with_desc), desc_maxiter=int(args.desc_maxiter))
         res = {"init_bench_tier_b1_simsopt": sims_out, "init_bench_tier_b2_desc": desc_out}
     elif sk == "id_pass_k":
         id_insts = load_id_eval_instances(n_per_stratum=20, unique_boundaries=True)
