@@ -320,8 +320,8 @@ def train_bet_c(args) -> int:
 
         # Genuine super-Nyquist 36x24 phase-jittered loss grid!
         ku1, ku2 = jax.random.split(k_jit, 2)
-        u_ze = jax.random.uniform(ku1, (B,), 0.0, 1.0)
-        u_th = jax.random.uniform(ku2, (B,), 0.0, 1.0)
+        u_ze = jax.random.uniform(ku1, (B,), minval=0.0, maxval=1.0)
+        u_th = jax.random.uniform(ku2, (B,), minval=0.0, maxval=1.0)
         l_xyz, l_nrm, l_da, _ = jax.vmap(
             lambda rc_i, zs_i, nf_i, uz, ut: af.eval_surface_grid_jax(
                 rc_i, zs_i, nf_i,
@@ -528,7 +528,7 @@ def train_bet_d(args) -> int:
         x_1p = (z0 + scfm.predict_velocity(pt["gen1"], sh1, sze, cd1, z0, t0_v, ctx_c, phi, msk, nfp, cfg)) * msk[:, :, None]
 
         ku1, ku2 = jax.random.split(k_jit, 2)
-        u_ze, u_th = jax.random.uniform(ku1, (B,), 0.0, 1.0), jax.random.uniform(ku2, (B,), 0.0, 1.0)
+        u_ze, u_th = jax.random.uniform(ku1, (B,), minval=0.0, maxval=1.0), jax.random.uniform(ku2, (B,), minval=0.0, maxval=1.0)
         l_xyz, l_nrm, l_da, _ = jax.vmap(
             lambda rc_i, zs_i, nf_i, uz, ut: af.eval_surface_grid_jax(
                 rc_i, zs_i, nf_i,
