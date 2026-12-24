@@ -780,81 +780,64 @@ print(f'CPU_MS={{float(np.median(ts)):.3f}}')
     return -1.0
 
 
-def _eval_one_bet(bname: str, bckpt: Path) -> dict[str, Any]:
-    import jax
+def _eval_one_bet_suite(bname: str, bckpt: Path, suite_key: str) -> Any:
     from desc.equilibrium import Equilibrium
     from scripts.run_phase3_id_ood_init_baselines import load_id_eval_instances
 
-    id_insts = load_id_eval_instances(n_per_stratum=20, unique_boundaries=True)
-    ood_insts, _ = rb.load_suite_npz(paths.DATA_CACHE_DIR / "ood_eval_suite.npz")
-    alien_insts = _build_alien_triad()
-    mb_npz = paths.DATA_CACHE_DIR / "id_holdout_multibasin_suite.npz"
-    mb_d = np.load(mb_npz, allow_pickle=False)
-    mb_idx = json.loads(str(mb_d["__index_json__"]))
-
-    print(f"\n================ TOURNAMENT: {bname} ================", flush=True)
-    cpu_ms = _time_bet_1core_cpu(bname, bckpt)
     pred_fn, samp_fn, _ = make_tournament_predictor(bname, bckpt)
-    r_id = _eval_step0_suite(id_insts, pred_fn, f"{bname}/ID-60")
-    jax.clear_caches(); gc.collect()
-    r_ood = _eval_step0_suite(ood_insts, pred_fn, f"{bname}/OOD-64")
-    r_al = _eval_step0_suite(alien_insts, pred_fn, f"{bname}/Alien-3")
-    jax.clear_caches(); gc.collect()
-
-    mb_order = sorted(range(len(mb_idx)), key=lambda idx: (int(mb_idx[idx]["nfp"]), int(mb_idx[idx]["ncoils"])))
-    mb_gens: list[Any] = [None] * len(mb_idx)
-    mb_refs: list[Any] = [None] * len(mb_idx)
-    mb_nfps: list[int] = [0] * len(mb_idx)
-    mb_as: list[float] = [0.0] * len(mb_idx)
-    for i_idx in mb_order:
-        rec = mb_idx[i_idx]
-        nf, nc, a_mb = int(rec["nfp"]), int(rec["ncoils"]), float(rec["minor_radius"])
-        p_ = f"mb_{rec['idx']:03d}"
-        r_c, z_s = np.array(mb_d[f"{p_}_r_cos"], np.float64), np.array(mb_d[f"{p_}_z_sin"], np.float64)
-        reqs_mb = np.array(mb_d[f"{p_}_reqs"], np.float64)
-        rcx, rcy, rcz = np.array(mb_d[f"{p_}_ref_cx"], np.float64), np.array(mb_d[f"{p_}_ref_cy"], np.float64), np.array(mb_d[f"{p_}_ref_cz"], np.float64)
-        eq = Equilibrium(surface=rb.build_desc_surface(r_c, z_s, nfp=nf, sym=True), check_orientation=False, ensure_nested=False)
-        ax_xyz = rb.extract_magnetic_axis_xyz(eq)
-        refs_i = [rb.eval_fourier_coils(rcx[m], rcy[m], rcz[m], n_pts=96)[0] for m in range(rcx.shape[0])]
-        coils_k, _, _ = samp_fn(r_c, z_s, reqs_mb, nf, nc, K=16, seed=9000 + i_idx, minor_radius=a_mb)
-        gens_i = []
-        for cx_k, cy_k, cz_k, cur_k in coils_k:
-            ev = rb.evaluate_coilset_desc_full(
-                eq=eq, cx=cx_k, cy=cy_k, cz=cz_k, currents=cur_k, reqs=reqs_mb, nfp=nf, sym=True,
-                surf_m=80, surf_n=80, coil_n=200, check_linking=False, check_outside_plasma=False, check_self_intersection=False,
-                axis_curve=ax_xyz, r_cos=r_c, z_sin=z_s,
-            )
-            pts_k, _, _, _ = rb.eval_fourier_coils(cx_k, cy_k, cz_k, n_pts=96)
-            phys_ok = False
-            if ev["strict"] and ev["all_physical_gates_passed"]:
-                pts_lk, _, _, _ = rb.eval_fourier_coils(cx_k, cy_k, cz_k, n_pts=64)
-                phys_ok = bool(
-                    rb.check_coilset_linking_gates(pts_lk, ax_xyz, nfp=nf, sym=True)["linking_passed"]
-                    and rb.check_coils_outside_plasma(pts_k, r_c, z_s, nfp=nf, sym=True)["coils_outside_plasma"]
-                    and rb.check_coil_self_intersection(pts_k, minor_radius=ev["minor_radius"])["no_self_intersection"]
+    if suite_key == "id_60":
+        id_insts = load_id_eval_instances(n_per_stratum=20, unique_boundaries=True)
+        return _eval_step0_suite(id_insts, pred_fn, f"{bname}/ID-60")
+    if suite_key == "ood_64":
+        ood_insts, _ = rb.load_suite_npz(paths.DATA_CACHE_DIR / "ood_eval_suite.npz")
+        return _eval_step0_suite(ood_insts, pred_fn, f"{bname}/OOD-64")
+    if suite_key == "alien_3":
+        alien_insts = _build_alien_triad()
+        return _eval_step0_suite(alien_insts, pred_fn, f"{bname}/Alien-3")
+    if suite_key == "holdout_30":
+        mb_npz = paths.DATA_CACHE_DIR / "id_holdout_multibasin_suite.npz"
+        mb_d = np.load(mb_npz, allow_pickle=False)
+        mb_idx = json.loads(str(mb_d["__index_json__"]))
+        mb_order = sorted(range(len(mb_idx)), key=lambda idx: (int(mb_idx[idx]["nfp"]), int(mb_idx[idx]["ncoils"])))
+        mb_gens: list[Any] = [None] * len(mb_idx)
+        mb_refs: list[Any] = [None] * len(mb_idx)
+        mb_nfps: list[int] = [0] * len(mb_idx)
+        mb_as: list[float] = [0.0] * len(mb_idx)
+        for i_idx in mb_order:
+            rec = mb_idx[i_idx]
+            nf, nc, a_mb = int(rec["nfp"]), int(rec["ncoils"]), float(rec["minor_radius"])
+            p_ = f"mb_{rec['idx']:03d}"
+            r_c, z_s = np.array(mb_d[f"{p_}_r_cos"], np.float64), np.array(mb_d[f"{p_}_z_sin"], np.float64)
+            reqs_mb = np.array(mb_d[f"{p_}_reqs"], np.float64)
+            rcx, rcy, rcz = np.array(mb_d[f"{p_}_ref_cx"], np.float64), np.array(mb_d[f"{p_}_ref_cy"], np.float64), np.array(mb_d[f"{p_}_ref_cz"], np.float64)
+            eq = Equilibrium(surface=rb.build_desc_surface(r_c, z_s, nfp=nf, sym=True), check_orientation=False, ensure_nested=False)
+            ax_xyz = rb.extract_magnetic_axis_xyz(eq)
+            refs_i = [rb.eval_fourier_coils(rcx[m], rcy[m], rcz[m], n_pts=96)[0] for m in range(rcx.shape[0])]
+            coils_k, _, _ = samp_fn(r_c, z_s, reqs_mb, nf, nc, K=16, seed=9000 + i_idx, minor_radius=a_mb)
+            gens_i = []
+            for cx_k, cy_k, cz_k, cur_k in coils_k:
+                ev = rb.evaluate_coilset_desc_full(
+                    eq=eq, cx=cx_k, cy=cy_k, cz=cz_k, currents=cur_k, reqs=reqs_mb, nfp=nf, sym=True,
+                    surf_m=80, surf_n=80, coil_n=200, check_linking=False, check_outside_plasma=False, check_self_intersection=False,
+                    axis_curve=ax_xyz, r_cos=r_c, z_sin=z_s,
                 )
-            gens_i.append({"strict": ev["strict"], "physically_valid_strict": phys_ok, "pts_unique": pts_k})
-        mb_gens[i_idx] = gens_i; mb_refs[i_idx] = refs_i; mb_nfps[i_idx] = nf; mb_as[i_idx] = a_mb
-    mb_res = rb.compute_mode_recall_precision(mb_gens, mb_refs, nfps=mb_nfps, minor_radii=mb_as, n_arclength_pts=96)
-    cov35 = float(mb_res["basin_coverage_unconditional"].get("cov@0.35a", 0.0))
-    cov50 = float(mb_res["basin_coverage_unconditional"].get("cov@0.50a", 0.0))
-    print(
-        f"  [SUMMARY {bname}] 1c_CPU={cpu_ms:.1f}ms | ID phys0={r_id['phys']:.3f} mean0={r_id['mean_score']:.3f} (SI={r_id['si_rate']:.3f},Lk={r_id['lk_rate']:.3f}) | "
-        f"OOD phys0={r_ood['phys']:.3f} mean0={r_ood['mean_score']:.3f} (SI={r_ood['si_rate']:.3f},Lk={r_ood['lk_rate']:.3f}) | Alien mean0={r_al['mean_score']:.3f} | "
-        f"Holdout cov35={cov35:.3f} cov50={cov50:.3f} valid={mb_res['n_shapes_with_ge1_valid']}/30",
-        flush=True,
-    )
-    return {
-        "cpu_1core_ms": round(cpu_ms, 2),
-        "id_60": r_id,
-        "ood_64": r_ood,
-        "alien_3": r_al,
-        "holdout_30": mb_res,
-    }
+                pts_k, _, _, _ = rb.eval_fourier_coils(cx_k, cy_k, cz_k, n_pts=96)
+                phys_ok = False
+                if ev["strict"] and ev["all_physical_gates_passed"]:
+                    pts_lk, _, _, _ = rb.eval_fourier_coils(cx_k, cy_k, cz_k, n_pts=64)
+                    phys_ok = bool(
+                        rb.check_coilset_linking_gates(pts_lk, ax_xyz, nfp=nf, sym=True)["linking_passed"]
+                        and rb.check_coils_outside_plasma(pts_k, r_c, z_s, nfp=nf, sym=True)["coils_outside_plasma"]
+                        and rb.check_coil_self_intersection(pts_k, minor_radius=ev["minor_radius"])["no_self_intersection"]
+                    )
+                gens_i.append({"strict": ev["strict"], "physically_valid_strict": phys_ok, "pts_unique": pts_k})
+            mb_gens[i_idx] = gens_i; mb_refs[i_idx] = refs_i; mb_nfps[i_idx] = nf; mb_as[i_idx] = a_mb
+        return rb.compute_mode_recall_precision(mb_gens, mb_refs, nfps=mb_nfps, minor_radii=mb_as, n_arclength_pts=96)
+    raise ValueError(f"Unknown suite_key={suite_key}")
 
 
 def eval_tournament(args) -> int:
-    """Strict apples-to-apples 4-Bet Tournament with subprocess isolation per bet (zero LLVM RAM leak)."""
+    """Strict apples-to-apples 4-Bet Tournament with clean subprocess isolation per (bet, suite)."""
     t0 = time.time()
     bets = [
         ("bet_a_amp_m2", Path(args.bet_a_ckpt)),
@@ -866,7 +849,7 @@ def eval_tournament(args) -> int:
     bet_map = dict(bets)
     if args.single_bet:
         bckpt = bet_map[args.single_bet]
-        res = _eval_one_bet(args.single_bet, bckpt)
+        res = _eval_one_bet_suite(args.single_bet, bckpt, args.single_suite)
         out_p = Path(args.out)
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_text(json.dumps(res, indent=2), encoding="utf-8")
@@ -884,19 +867,47 @@ def eval_tournament(args) -> int:
             print(f"[RESUME {bname}] Reusing {sub_out}", flush=True)
             board[bname] = json.loads(sub_out.read_text(encoding="utf-8"))
             continue
-        cmd = [
-            sys.executable, "-u", str(Path(__file__).resolve()),
-            "--mode", "eval_tournament", "--single-bet", bname,
-            "--bet-a-ckpt", str(args.bet_a_ckpt),
-            "--bet-b-ckpt", str(args.bet_b_ckpt),
-            "--bet-c-ckpt", str(args.bet_c_ckpt),
-            "--bet-d-ckpt", str(args.bet_d_ckpt),
-            "--out", str(sub_out),
-        ]
-        proc = subprocess.run(cmd, cwd=str(REPO_DIR))
-        if proc.returncode != 0 or not sub_out.exists():
-            raise RuntimeError(f"Tournament eval failed for {bname} (rc={proc.returncode})")
-        board[bname] = json.loads(sub_out.read_text(encoding="utf-8"))
+        # Reuse identical Bet A (arm_C_amp_m2) from bet0_gatekeeper if already computed on exact same ckpt!
+        if bname == "bet_a_amp_m2" and (out_p.parent / "bet0_arm_arm_C_amp_m2.json").exists():
+            print(f"[REUSE {bname}] Reusing identical arm_C_amp_m2 from bet0_gatekeeper!", flush=True)
+            c2 = json.loads((out_p.parent / "bet0_arm_arm_C_amp_m2.json").read_text(encoding="utf-8"))
+            cpu_ms = _time_bet_1core_cpu(bname, bckpt)
+            res_b = {"cpu_1core_ms": round(cpu_ms, 2), **c2}
+            sub_out.write_text(json.dumps(res_b, indent=2), encoding="utf-8")
+            board[bname] = res_b
+            continue
+        print(f"\n================ TOURNAMENT: {bname} ================", flush=True)
+        cpu_ms = _time_bet_1core_cpu(bname, bckpt)
+        res_b: dict[str, Any] = {"cpu_1core_ms": round(cpu_ms, 2)}
+        for sk in ("id_60", "ood_64", "alien_3", "holdout_30"):
+            sp = out_p.parent / f"tournament_{bname}_{sk}.json"
+            if args.resume and sp.exists() and sp.stat().st_size > 64:
+                res_b[sk] = json.loads(sp.read_text(encoding="utf-8"))
+                continue
+            cmd = [
+                sys.executable, "-u", str(Path(__file__).resolve()),
+                "--mode", "eval_tournament", "--single-bet", bname, "--single-suite", sk,
+                "--bet-a-ckpt", str(args.bet_a_ckpt),
+                "--bet-b-ckpt", str(args.bet_b_ckpt),
+                "--bet-c-ckpt", str(args.bet_c_ckpt),
+                "--bet-d-ckpt", str(args.bet_d_ckpt),
+                "--out", str(sp),
+            ]
+            proc = subprocess.run(cmd, cwd=str(REPO_DIR))
+            if proc.returncode != 0 or not sp.exists():
+                raise RuntimeError(f"Tournament eval failed for {bname}/{sk} (rc={proc.returncode})")
+            res_b[sk] = json.loads(sp.read_text(encoding="utf-8"))
+        r_id, r_ood, r_al, mb_res = res_b["id_60"], res_b["ood_64"], res_b["alien_3"], res_b["holdout_30"]
+        cov35 = float(mb_res["basin_coverage_unconditional"].get("cov@0.35a", 0.0))
+        cov50 = float(mb_res["basin_coverage_unconditional"].get("cov@0.50a", 0.0))
+        print(
+            f"  [SUMMARY {bname}] 1c_CPU={cpu_ms:.1f}ms | ID phys0={r_id['phys']:.3f} mean0={r_id['mean_score']:.3f} (SI={r_id['si_rate']:.3f},Lk={r_id['lk_rate']:.3f}) | "
+            f"OOD phys0={r_ood['phys']:.3f} mean0={r_ood['mean_score']:.3f} (SI={r_ood['si_rate']:.3f},Lk={r_ood['lk_rate']:.3f}) | Alien mean0={r_al['mean_score']:.3f} | "
+            f"Holdout cov35={cov35:.3f} cov50={cov50:.3f} valid={mb_res['n_shapes_with_ge1_valid']}/30",
+            flush=True,
+        )
+        sub_out.write_text(json.dumps(res_b, indent=2), encoding="utf-8")
+        board[bname] = res_b
 
     out_p.write_text(json.dumps({"bets": board, "elapsed_s": round(time.time() - t0, 1)}, indent=2), encoding="utf-8")
     print(f"\n[TOURNAMENT DONE] Saved {out_p} in {time.time()-t0:.1f}s", flush=True)
@@ -928,6 +939,7 @@ def main() -> int:
     parser.add_argument("--log-every", type=int, default=250)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--single-bet", type=str, default="")
+    parser.add_argument("--single-suite", type=str, default="")
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
     if args.mode == "train_b":

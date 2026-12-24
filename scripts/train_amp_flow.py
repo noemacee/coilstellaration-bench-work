@@ -1052,22 +1052,17 @@ def make_amp_flow_predictor(
 
 
 def _eval_step0_suite(instances: list[rb.BenchmarkInstance], predict_fn, tag: str) -> dict[str, Any]:
-    import gc
-    import jax
     from desc.equilibrium import Equilibrium
 
-    # Group by (boundary Fourier shape, nfp, ncoils) so BOTH DESC and predictor stay hot; clear cache only once at midpoint if >=48 shapes!
+    # Group by (boundary Fourier shape, nfp, ncoils) so DESC & predictor stay 100% hot with ZERO recompilation!
+    # NEVER call jax.clear_caches() mid-process (XLA/LLVM does not unmap old code sections -> doubles vm.max_map_count!).
     order = sorted(
         range(len(instances)),
         key=lambda idx: (instances[idx].r_cos.shape, int(instances[idx].nfp), int(instances[idx].ncoils)),
     )
     recs: list[dict[str, Any] | None] = [None] * len(instances)
     fe_ratios = []
-    mid_k = len(order) // 2 if len(order) >= 48 else -1
-    for step_k, orig_i in enumerate(order):
-        if step_k == mid_k:
-            jax.clear_caches()
-            gc.collect()
+    for orig_i in order:
         inst = instances[orig_i]
         dsurf = rb.build_desc_surface(inst.r_cos, inst.z_sin, nfp=inst.nfp, sym=inst.sym)
         eq = Equilibrium(surface=dsurf, check_orientation=False, ensure_nested=False)
@@ -1199,9 +1194,17 @@ def run_bet0_gatekeeper(args) -> int:
     alien_insts = _build_alien_triad()
     mb_npz = paths.DATA_CACHE_DIR / "id_holdout_multibasin_suite.npz"
 
+    out_dir = Path(args.out).parent
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cpu_cache_p = out_dir / "bet0_cpu_ms.json"
     if args.single_arm:
         cpu_ms = {}
         b1_eq_steps = int(args.b1_steps_override)
+    elif cpu_cache_p.exists() and cpu_cache_p.stat().st_size > 32:
+        cpu_ms = json.loads(cpu_cache_p.read_text(encoding="utf-8"))
+        c_ms = cpu_ms.get("arm_C_m2", 44.3)
+        b1_eq_steps = 4 if (cpu_ms.get("arm_B1_lbfgs_4", 999.0) <= 1.15 * c_ms) else 2
+        print(f"\n[Bet-0 1/3] Reusing cached 1-core CPU ms: {json.dumps(cpu_ms)} (b1_eq_steps={b1_eq_steps})", flush=True)
     else:
         # 1. Measure honest 1-core pinned CPU ms for Arm C (M=1, M=2), Arm B1 (1, 2, 4 steps), and Arm B2 (1-step CG-GN)
         print("\n[Bet-0 1/3] Timing all arms strictly on 1-core pinned CPU (clean JAX-CPU subprocess)...", flush=True)
@@ -1214,6 +1217,7 @@ def run_bet0_gatekeeper(args) -> int:
             "arm_B1_lbfgs_4": _measure_1core_cpu_ms_subprocess(ckpt_p, "lbfgs", 0, 4),
             "arm_B2_cggn_1": _measure_1core_cpu_ms_subprocess(ckpt_p, "cggn", 0, 1),
         }
+        cpu_cache_p.write_text(json.dumps(cpu_ms, indent=2), encoding="utf-8")
         print(f"  1-core CPU ms: {json.dumps(cpu_ms)}", flush=True)
 
         # Pick equal-wall-clock B1 step count matching Arm C M=2 (minimum 2 steps so B1 is never strawmanned!)
@@ -1223,7 +1227,7 @@ def run_bet0_gatekeeper(args) -> int:
             b1_eq_steps = 4 if cpu_ms["arm_B1_lbfgs_4"] <= 1.15 * c_ms else 2
         print(f"  Selected equal-wall-clock Arm B1 L-BFGS steps = {b1_eq_steps} (vs Arm C M=2 = {c_ms:.1f} ms)", flush=True)
 
-    # 2. Evaluate all arms in clean isolated subprocesses (keeps DESC hot per arm, frees 100% RAM between arms!)
+    # 2. Evaluate every (arm, suite) in its own clean subprocess -> <25k mmaps/proc, zero DESC recompiles!
     arms_spec = [
         ("arm_A_phase1", "phase1", 0, 0),
         (f"arm_B1_lbfgs_{b1_eq_steps}", "lbfgs", 0, b1_eq_steps),
@@ -1232,18 +1236,15 @@ def run_bet0_gatekeeper(args) -> int:
         ("arm_C_amp_m2", "amp", 2, 0),
     ]
 
-    def _eval_arm_in_proc(name: str, arm_t: str, fb_s: int, a_it: int) -> dict[str, Any]:
-        import gc
-        import jax
-        print(f"\n--- Evaluating {name} ---", flush=True)
+    def _eval_arm_suite_in_proc(name: str, arm_t: str, fb_s: int, a_it: int, suite_key: str) -> Any:
         pred_fn, samp_fn, _ = make_amp_flow_predictor(ckpt_p, n_steps=6, method="euler", fb_steps=fb_s, arm=arm_t, arm_iters=a_it)
-        res_id = _eval_step0_suite(id_insts, pred_fn, f"{name}/ID-60")
-        jax.clear_caches(); gc.collect()
-        res_ood = _eval_step0_suite(ood_insts, pred_fn, f"{name}/OOD-64")
-        res_al = _eval_step0_suite(alien_insts, pred_fn, f"{name}/Alien-3")
-        jax.clear_caches(); gc.collect()
-        mb_res = None
-        if name in ("arm_A_phase1", f"arm_B1_lbfgs_{b1_eq_steps}", "arm_C_amp_m1", "arm_C_amp_m2"):
+        if suite_key == "id_60":
+            return _eval_step0_suite(id_insts, pred_fn, f"{name}/ID-60")
+        if suite_key == "ood_64":
+            return _eval_step0_suite(ood_insts, pred_fn, f"{name}/OOD-64")
+        if suite_key == "alien_3":
+            return _eval_step0_suite(alien_insts, pred_fn, f"{name}/Alien-3")
+        if suite_key == "holdout_30":
             from desc.equilibrium import Equilibrium
             mb_d = np.load(mb_npz, allow_pickle=False)
             mb_idx = json.loads(str(mb_d["__index_json__"]))
@@ -1286,37 +1287,47 @@ def run_bet0_gatekeeper(args) -> int:
             cov50_m = float(mb_res["basin_coverage_unconditional"].get("cov@0.50a", 0.0))
             n_val_m = int(mb_res["n_shapes_with_ge1_valid"])
             print(f"  [{name}/Holdout-30] cov@0.35a={cov35_m:.3f} cov@0.50a={cov50_m:.3f} valid={n_val_m}/30", flush=True)
-        return {"id_60": res_id, "ood_64": res_ood, "alien_3": res_al, "holdout_30": mb_res}
+            return mb_res
+        raise ValueError(f"Unknown suite_key={suite_key}")
 
     if args.single_arm:
         spec_map = {s[0]: s for s in arms_spec}
         nm, at, fbs, ait = spec_map[args.single_arm]
-        res_one = _eval_arm_in_proc(nm, at, fbs, ait)
+        res_one = _eval_arm_suite_in_proc(nm, at, fbs, ait, args.single_suite)
         out_p = Path(args.out)
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_text(json.dumps(res_one, indent=2), encoding="utf-8")
         return 0
 
     arm_results: dict[str, Any] = {}
-    out_dir = Path(args.out).parent
-    out_dir.mkdir(parents=True, exist_ok=True)
-    print("\n[Bet-0 2/3] Evaluating all 5 arms head-to-head on identical z0 (isolated subprocess per arm)...", flush=True)
+    print("\n[Bet-0 2/3] Evaluating all 5 arms head-to-head on identical z0 (clean subprocess per suite)...", flush=True)
     for name, arm_t, fb_s, a_it in arms_spec:
         sub_p = out_dir / f"bet0_arm_{name}.json"
         if sub_p.exists() and sub_p.stat().st_size > 128:
             print(f"  [RESUME {name}] Reusing {sub_p}", flush=True)
             arm_results[name] = json.loads(sub_p.read_text(encoding="utf-8"))
             continue
-        cmd = [
-            sys.executable, "-u", str(Path(__file__).resolve()),
-            "--stage", "bet0_gatekeeper", "--ckpt", str(ckpt_p),
-            "--single-arm", name, "--b1-steps-override", str(b1_eq_steps),
-            "--out", str(sub_p),
-        ]
-        proc = subprocess.run(cmd, cwd=str(REPO_DIR))
-        if proc.returncode != 0 or not sub_p.exists():
-            raise RuntimeError(f"Gatekeeper arm {name} failed (rc={proc.returncode})")
-        arm_results[name] = json.loads(sub_p.read_text(encoding="utf-8"))
+        print(f"\n--- Evaluating {name} ---", flush=True)
+        want_ho = name in ("arm_A_phase1", f"arm_B1_lbfgs_{b1_eq_steps}", "arm_C_amp_m1", "arm_C_amp_m2")
+        suites = ["id_60", "ood_64", "alien_3"] + (["holdout_30"] if want_ho else [])
+        arm_d: dict[str, Any] = {"holdout_30": None}
+        for sk in suites:
+            sp = out_dir / f"bet0_arm_{name}_{sk}.json"
+            if sp.exists() and sp.stat().st_size > 64:
+                arm_d[sk] = json.loads(sp.read_text(encoding="utf-8"))
+                continue
+            cmd = [
+                sys.executable, "-u", str(Path(__file__).resolve()),
+                "--stage", "bet0_gatekeeper", "--ckpt", str(ckpt_p),
+                "--single-arm", name, "--single-suite", sk, "--b1-steps-override", str(b1_eq_steps),
+                "--out", str(sp),
+            ]
+            proc = subprocess.run(cmd, cwd=str(REPO_DIR))
+            if proc.returncode != 0 or not sp.exists():
+                raise RuntimeError(f"Gatekeeper arm {name}/{sk} failed (rc={proc.returncode})")
+            arm_d[sk] = json.loads(sp.read_text(encoding="utf-8"))
+        sub_p.write_text(json.dumps(arm_d, indent=2), encoding="utf-8")
+        arm_results[name] = arm_d
 
     # 3. Enforce exact Professor KILL Criteria!
     print("\n[Bet-0 3/3] Checking Professor's 3 Hard KILL Criteria...", flush=True)
@@ -1588,6 +1599,7 @@ def main() -> int:
     parser.add_argument("--val-every", type=int, default=4000)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--single-arm", type=str, default="")
+    parser.add_argument("--single-suite", type=str, default="")
     parser.add_argument("--b1-steps-override", type=int, default=2)
     args = parser.parse_args()
 
