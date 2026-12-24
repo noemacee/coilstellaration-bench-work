@@ -791,6 +791,12 @@ def _eval_one_bet_suite(bname: str, bckpt: Path, suite_key: str) -> Any:
     if suite_key == "ood_64":
         ood_insts, _ = rb.load_suite_npz(paths.DATA_CACHE_DIR / "ood_eval_suite.npz")
         return _eval_step0_suite(ood_insts, pred_fn, f"{bname}/OOD-64")
+    if suite_key == "ood_64_a":
+        ood_insts, _ = rb.load_suite_npz(paths.DATA_CACHE_DIR / "ood_eval_suite.npz")
+        return _eval_step0_suite(ood_insts[:32], pred_fn, f"{bname}/OOD-64[0:32]")
+    if suite_key == "ood_64_b":
+        ood_insts, _ = rb.load_suite_npz(paths.DATA_CACHE_DIR / "ood_eval_suite.npz")
+        return _eval_step0_suite(ood_insts[32:], pred_fn, f"{bname}/OOD-64[32:64]", seed_offset=32)
     if suite_key == "alien_3":
         alien_insts = _build_alien_triad()
         return _eval_step0_suite(alien_insts, pred_fn, f"{bname}/Alien-3")
@@ -879,7 +885,7 @@ def eval_tournament(args) -> int:
         print(f"\n================ TOURNAMENT: {bname} ================", flush=True)
         cpu_ms = _time_bet_1core_cpu(bname, bckpt)
         res_b: dict[str, Any] = {"cpu_1core_ms": round(cpu_ms, 2)}
-        for sk in ("id_60", "ood_64", "alien_3", "holdout_30"):
+        for sk in ("id_60", "ood_64_a", "ood_64_b", "alien_3", "holdout_30"):
             sp = out_p.parent / f"tournament_{bname}_{sk}.json"
             if args.resume and sp.exists() and sp.stat().st_size > 64:
                 res_b[sk] = json.loads(sp.read_text(encoding="utf-8"))
@@ -897,6 +903,20 @@ def eval_tournament(args) -> int:
             if proc.returncode != 0 or not sp.exists():
                 raise RuntimeError(f"Tournament eval failed for {bname}/{sk} (rc={proc.returncode})")
             res_b[sk] = json.loads(sp.read_text(encoding="utf-8"))
+        oa, ob = res_b.pop("ood_64_a"), res_b.pop("ood_64_b")
+        recs_ood = oa["per_instance"] + ob["per_instance"]
+        res_b["ood_64"] = {
+            "n": len(recs_ood),
+            "strict": float(np.mean([r["strict"] for r in recs_ood])),
+            "phys": float(np.mean([r["phys"] for r in recs_ood])),
+            "mean_score": float(np.mean([r["score"] for r in recs_ood])),
+            "fe_median": float(np.median([r["fe"] for r in recs_ood])),
+            "si_rate": float(np.mean([r["si"] for r in recs_ood])),
+            "lk_rate": float(np.mean([r["lk"] for r in recs_ood])),
+            "init_ms_median": float(np.median([r["init_ms"] for r in recs_ood])),
+            "fe_80x80_over_fb_median": oa.get("fe_80x80_over_fb_median"),
+            "per_instance": recs_ood,
+        }
         r_id, r_ood, r_al, mb_res = res_b["id_60"], res_b["ood_64"], res_b["alien_3"], res_b["holdout_30"]
         cov35 = float(mb_res["basin_coverage_unconditional"].get("cov@0.35a", 0.0))
         cov50 = float(mb_res["basin_coverage_unconditional"].get("cov@0.50a", 0.0))

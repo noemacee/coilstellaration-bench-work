@@ -1051,7 +1051,7 @@ def make_amp_flow_predictor(
     return predict_best, sample_coilsets, cfg
 
 
-def _eval_step0_suite(instances: list[rb.BenchmarkInstance], predict_fn, tag: str) -> dict[str, Any]:
+def _eval_step0_suite(instances: list[rb.BenchmarkInstance], predict_fn, tag: str, seed_offset: int = 0) -> dict[str, Any]:
     from desc.equilibrium import Equilibrium
 
     # Group by (boundary Fourier shape, nfp, ncoils) so DESC & predictor stay 100% hot with ZERO recompilation!
@@ -1067,7 +1067,7 @@ def _eval_step0_suite(instances: list[rb.BenchmarkInstance], predict_fn, tag: st
         dsurf = rb.build_desc_surface(inst.r_cos, inst.z_sin, nfp=inst.nfp, sym=inst.sym)
         eq = Equilibrium(surface=dsurf, check_orientation=False, ensure_nested=False)
         ax_xyz = rb.extract_magnetic_axis_xyz(eq)
-        (cx, cy, cz, cur), info = predict_fn(inst.r_cos, inst.z_sin, inst.reqs, inst.nfp, inst.ncoils, seed=1000 + orig_i, minor_radius=inst.minor_radius)
+        (cx, cy, cz, cur), info = predict_fn(inst.r_cos, inst.z_sin, inst.reqs, inst.nfp, inst.ncoils, seed=1000 + seed_offset + orig_i, minor_radius=inst.minor_radius)
         ev = rb.evaluate_coilset_desc_full(
             eq=eq, cx=cx, cy=cy, cz=cz, currents=cur, reqs=inst.reqs,
             nfp=inst.nfp, sym=inst.sym, surf_m=80, surf_n=80, coil_n=200,
@@ -1242,6 +1242,10 @@ def run_bet0_gatekeeper(args) -> int:
             return _eval_step0_suite(id_insts, pred_fn, f"{name}/ID-60")
         if suite_key == "ood_64":
             return _eval_step0_suite(ood_insts, pred_fn, f"{name}/OOD-64")
+        if suite_key == "ood_64_a":
+            return _eval_step0_suite(ood_insts[:32], pred_fn, f"{name}/OOD-64[0:32]")
+        if suite_key == "ood_64_b":
+            return _eval_step0_suite(ood_insts[32:], pred_fn, f"{name}/OOD-64[32:64]", seed_offset=32)
         if suite_key == "alien_3":
             return _eval_step0_suite(alien_insts, pred_fn, f"{name}/Alien-3")
         if suite_key == "holdout_30":
@@ -1309,7 +1313,7 @@ def run_bet0_gatekeeper(args) -> int:
             continue
         print(f"\n--- Evaluating {name} ---", flush=True)
         want_ho = name in ("arm_A_phase1", f"arm_B1_lbfgs_{b1_eq_steps}", "arm_C_amp_m1", "arm_C_amp_m2")
-        suites = ["id_60", "ood_64", "alien_3"] + (["holdout_30"] if want_ho else [])
+        suites = ["id_60", "ood_64_a", "ood_64_b", "alien_3"] + (["holdout_30"] if want_ho else [])
         arm_d: dict[str, Any] = {"holdout_30": None}
         for sk in suites:
             sp = out_dir / f"bet0_arm_{name}_{sk}.json"
@@ -1326,6 +1330,27 @@ def run_bet0_gatekeeper(args) -> int:
             if proc.returncode != 0 or not sp.exists():
                 raise RuntimeError(f"Gatekeeper arm {name}/{sk} failed (rc={proc.returncode})")
             arm_d[sk] = json.loads(sp.read_text(encoding="utf-8"))
+        # Merge ood_64_a + ood_64_b -> exact ood_64 summary!
+        oa, ob = arm_d.pop("ood_64_a"), arm_d.pop("ood_64_b")
+        recs_ood = oa["per_instance"] + ob["per_instance"]
+        arm_d["ood_64"] = {
+            "n": len(recs_ood),
+            "strict": float(np.mean([r["strict"] for r in recs_ood])),
+            "phys": float(np.mean([r["phys"] for r in recs_ood])),
+            "mean_score": float(np.mean([r["score"] for r in recs_ood])),
+            "fe_median": float(np.median([r["fe"] for r in recs_ood])),
+            "si_rate": float(np.mean([r["si"] for r in recs_ood])),
+            "lk_rate": float(np.mean([r["lk"] for r in recs_ood])),
+            "init_ms_median": float(np.median([r["init_ms"] for r in recs_ood])),
+            "fe_80x80_over_fb_median": oa.get("fe_80x80_over_fb_median"),
+            "per_instance": recs_ood,
+        }
+        print(
+            f"  [{name}/OOD-64 MERGED] strict={arm_d['ood_64']['strict']:.3f} phys={arm_d['ood_64']['phys']:.3f} "
+            f"mean={arm_d['ood_64']['mean_score']:.3f} fe_med={arm_d['ood_64']['fe_median']:.4f} "
+            f"SI={arm_d['ood_64']['si_rate']:.3f} Lk={arm_d['ood_64']['lk_rate']:.3f}",
+            flush=True,
+        )
         sub_p.write_text(json.dumps(arm_d, indent=2), encoding="utf-8")
         arm_results[name] = arm_d
 
