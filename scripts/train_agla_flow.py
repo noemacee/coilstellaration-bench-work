@@ -449,7 +449,15 @@ def train_agla(args) -> int:
         }
         mode_mean = jnp.asarray(prev["mode_mean"], jnp.float32)
         mode_std = jnp.asarray(prev["mode_std"], jnp.float32)
-        print(f"  Warm-started AGLA from {args.init_agla_ckpt}", flush=True)
+        if is_hardtail:
+            # Professor + Postdoc Round 2 surgical fe-wall weights (preserving cc/cp/cv & multi-basin diversity!)
+            cfg["w_hinge_fe"] = 16.0
+            cfg["w_hinge_cc"] = 10.0
+            cfg["w_hinge_cp"] = 10.0
+            cfg["w_hinge_cv"] = 8.0
+            cfg["margin_fe"] = 0.80
+            cfg["mu_prox"] = float(args.mu_prox)
+        print(f"  Warm-started AGLA from {args.init_agla_ckpt} (w_fe={cfg['w_hinge_fe']}, m_fe={cfg['margin_fe']}, mu_prox={args.mu_prox})", flush=True)
     else:
         with Path(args.gen2_ckpt).open("rb") as f:
             g2 = pickle.load(f)
@@ -559,6 +567,16 @@ def train_agla(args) -> int:
     eval_loss_ckpt = jax.checkpoint(eval_loss_fn)
     eval_adj_ckpt = jax.checkpoint(eval_adj_fn)
     mu_prox = jnp.float32(args.mu_prox)
+    # Postdoc Round 2 physics insight: lock basin-defining low harmonics (c0, k<=2, current) via mu_prox,
+    # while freeing k=3..7 harmonics (indices 0..4, 10..14 per axis) to cancel high-order Biot-Savart fe!
+    if is_hardtail:
+        pm_np = np.zeros((scfm.LATENT_DIM,), dtype=np.float32)
+        for ax_off in (0, 15, 30):
+            pm_np[ax_off + 5 : ax_off + 10] = 1.0  # sin2, sin1, c0, cos1, cos2
+        pm_np[45] = 1.0  # current channel
+        prox_mode_w = jnp.asarray(pm_np, jnp.float32)[None, None, :]
+    else:
+        prox_mode_w = jnp.ones((1, 1, scfm.LATENT_DIM), jnp.float32)
     n_ze_loss, n_th_loss = 36, 24
 
     p_ema = jax.tree_util.tree_map(lambda x: x.copy(), p_train)
@@ -654,8 +672,11 @@ def train_agla(args) -> int:
         loc_l = base_b + x_late * mode_std[None, None, :] + mode_mean[None, None, :]
         ev_l_loss = jax.vmap(eval_loss_ckpt)(loc_l, axc, phi, msk, nfp, l_xyz, l_nrm, l_da, a_b, reqs_b, sxyz)
 
-        # Dual-Adjoint feedback steps (M=1 or M=2) with stop_gradient on dual VJP features!
+        # Dual-Adjoint feedback steps (M=1 or M=2) with stop_gradient on dual VJP features
+        # + Professor's intermediate supervision 0.5*J(C^(1)) when M>=2 so BOTH M=1 and M=2 stay sharp!
+        cap = lambda z: 30.0 * jnp.log1p(jnp.maximum(z, 0.0) / 30.0)
         x_cur = x_late
+        j_mid = jnp.float32(0.0)
         for s_i in range(fb_steps):
             ev_adj = jax.vmap(eval_adj_ckpt, in_axes=(0, 0, None, None, 0, 0, 0, 0, 0, 0, 0, 0, 0))(
                 jax.lax.stop_gradient(x_cur), base_b, mode_mean, mode_std, axc, phi, msk, nfp, sxyz, snrm, sda, a_b, reqs_b
@@ -665,18 +686,22 @@ def train_agla(args) -> int:
                 sf, sxyz, sze, ctx_c, axc, phi, msk, nfp, a_b, glob_b, s_i, cfg, surf_h_enc=sh_l,
             )
             x_cur = af.apply_agla_multiplicative_update(x_cur, dx, base_b, mode_mean, mode_std, msk)
+            if fb_steps > 1 and s_i == 0:
+                loc_m1 = base_b + x_cur * mode_std[None, None, :] + mode_mean[None, None, :]
+                ev_m1 = jax.vmap(eval_loss_ckpt)(loc_m1, axc, phi, msk, nfp, l_xyz, l_nrm, l_da, a_b, reqs_b, sxyz)
+                j_mid = jnp.mean(cap(ev_m1["j_hinge"]))
 
         loc_f = base_b + x_cur * mode_std[None, None, :] + mode_mean[None, None, :]
         ev_f_loss = jax.vmap(eval_loss_ckpt)(loc_f, axc, phi, msk, nfp, l_xyz, l_nrm, l_da, a_b, reqs_b, sxyz)
 
-        cap = lambda z: 30.0 * jnp.log1p(jnp.maximum(z, 0.0) / 30.0)
         j_f = jnp.mean(cap(ev_f_loss["j_hinge"]))
         j_l = jnp.mean(cap(ev_l_loss["j_hinge"]))
-        # Apply proximal tether ONLY to real rows (let OOD rows move freely to satisfy thick blankets & alien topologies!)
+        # Apply proximal tether ONLY to real rows (and only k<=2 basin modes in Iter 2!)
         n_r = r_idx.shape[0]
         is_real = (jnp.arange(B) < n_r).astype(jnp.float32)[:, None, None]
-        prox = 0.5 * mu_prox * jnp.sum(is_real * msk[:, :, None] * (x_cur - x_ref) ** 2) / jnp.maximum(jnp.sum(is_real), 1.0)
-        return j_f + 0.30 * j_l + prox, (j_f, j_l, prox, jnp.mean(ev_l_loss["fe_max"]), jnp.mean(ev_f_loss["fe_max"]), jnp.mean((ev_f_loss["j_raw"] <= 1e-6).astype(jnp.float32)))
+        prox = 0.5 * mu_prox * jnp.sum(is_real * msk[:, :, None] * prox_mode_w * (x_cur - x_ref) ** 2) / jnp.maximum(jnp.sum(is_real), 1.0)
+        tot = j_f + (0.50 * j_mid if fb_steps > 1 else 0.0) + 0.25 * j_l + prox
+        return tot, (j_f, j_l, prox, jnp.mean(ev_l_loss["fe_max"]), jnp.mean(ev_f_loss["fe_max"]), jnp.mean((ev_f_loss["j_raw"] <= 1e-6).astype(jnp.float32)))
 
     @jax.jit
     def train_step(pt, ema_t, st, r_idx, o_idx, sk):
@@ -714,8 +739,8 @@ def train_agla(args) -> int:
     accs = np.zeros(6, dtype=np.float64); cnt = 0; t_tr = time.time()
     for step in range(1, args.steps + 1):
         if is_hardtail:
-            # 50% tight real (fe <= 0.018) + 50% regular real + OOD!
-            n_t = n_r // 2
+            # Professor Round 2 balanced mix: ~35% tight real + ~27% broad/loose-medium real + ~38% OOD-cert!
+            n_t = int(round(n_r * 0.55))
             n_reg = n_r - n_t
             n_qr = int(round(n_reg * 0.30))
             r_b = np.concatenate([
