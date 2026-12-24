@@ -191,6 +191,31 @@ class TestAmpFlowV3Primitives(unittest.TestCase):
         self.assertTrue(bool(jnp.all(jnp.isfinite(x_la))))
         self.assertTrue(bool(jnp.all(jnp.isfinite(x_1p))))
 
+        # Verify Phase 2 AGLA-Flow Dual-Adjoint VJP [g_fe_raw, g_geom] + multiplicative positive current simplex!
+        agla_cfg = dict(cfg)
+        agla_cfg.update({"d_fb": 64, "l_fb": 1, "h_fb": 4, "ada_rank_fb": 16})
+        ev_loss_ag, ev_adj_ag = af.make_agla_physics_and_adjoint_engine(p_bs=32, p_geom=24, cfg=agla_cfg)
+        adj_out = ev_adj_ag(
+            jnp.zeros_like(base_j), base_j, mean_j, std_j, jnp.asarray(ax_p), jnp.asarray(phi_p), jnp.asarray(msk),
+            jnp.int32(4), jnp.asarray(cl["surf_xyz"]), jnp.asarray(cl["surf_nrm"]), jnp.asarray(cl["surf_da"]),
+            jnp.float32(cl["minor_radius_n"]), reqs_t,
+        )
+        self.assertEqual(adj_out["f_coil_agla"].shape, (scfm.NC_MAX, af.D_AGLA_COIL))
+        self.assertTrue(bool(jnp.all(jnp.isfinite(adj_out["f_coil_agla"]))))
+        self.assertGreater(float(jnp.linalg.norm(adj_out["g_fe"])), 1e-4, "Un-dead-zoned g_fe_raw must be nonzero!")
+        p_agfb = af.init_agla_feedback_params(jax.random.PRNGKey(4), agla_cfg)
+        dx_ag = af.apply_amp_feedback_step(
+            p_agfb, jnp.zeros_like(base_j), adj_out["f_surf"], adj_out["f_coil_agla"],
+            jnp.asarray(cl["surf_feats"]), jnp.asarray(cl["surf_xyz"]), jnp.asarray(cl["surf_ze"]),
+            jnp.asarray(ctx_p), jnp.asarray(ax_p), jnp.asarray(phi_p), jnp.asarray(msk),
+            jnp.int32(4), jnp.float32(cl["minor_radius_n"]), glob, 0, agla_cfg,
+        )
+        self.assertLess(float(jnp.max(jnp.abs(dx_ag))), 1e-6, "Zero-init AGLA Delta_psi must start at identity!")
+        x_up = af.apply_agla_multiplicative_update(jnp.zeros_like(base_j), jnp.ones_like(base_j) * 0.5, base_j, mean_j, std_j, jnp.asarray(msk))
+        loc_up = base_j + x_up * std_j[None, :] + mean_j[None, :]
+        cur_act = np.asarray(loc_up[:5, 45])
+        self.assertTrue(np.all(cur_act > 0.0) and abs(float(np.mean(cur_act)) - 1.0) < 1e-4)
+
 
 if __name__ == "__main__":
     unittest.main()

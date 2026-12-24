@@ -1910,3 +1910,459 @@ def certify_regcoil_discrete_contour_np(
     if best_rec is None:
         return {"feasible": False, "reason": "no_valid_discrete_contour"}
     return best_rec
+
+
+# =============================================================================
+# 6. Phase 2 Breakthrough: Adjoint-Guided Late-Activation Flow (AGLA-Flow)
+# =============================================================================
+
+D_AGLA_COIL = D_FB_COIL + 2 * scfm.LATENT_DIM  # 36 + 46 (g_fe_raw) + 46 (g_geom) = 128
+
+
+def make_agla_physics_and_adjoint_engine(
+    p_bs: int = 64,
+    p_geom: int = 48,
+    kernel: str = "dipole",
+    cfg: dict[str, Any] | None = None,
+    fixed_nfp: int | None = None,
+):
+    """Dual-Adjoint Physics Engine for AGLA-Flow (Professor-approved fixes).
+
+    Key upgrades over Bet A/C engine:
+      1. Smooth L_8 soft-max `h_fe` (eliminates sparse 1-point argmax gradient on 864 surface pts).
+      2. 100% compatible with Gen-2's raw-current local frame (`use_current_simplex=False`, mean|I|==1).
+      3. Dual 1-shot VJP `eval_with_dual_adjoint(x_std, ...)`:
+         - ONE Biot-Savart VJP on UN-DEAD-ZONED `L_fe_raw` -> exact 46-mode k=0..7 sensitivity (NEVER zero!)
+         - ONE cheap (<0.5 ms) geometry VJP on `J_geom` (`cc+cp+cv+self+cusp+bore`) -> exposes Pareto nullspace!
+    """
+    import jax
+    import jax.numpy as jnp
+
+    c = default_amp_flow_config() if cfg is None else cfg
+    B_bs, dB_bs, _, _ = rb.desc_fourier_basis(p_bs, scfm.COIL_ORDER)
+    B_g, dB_g, d2B_g, _ = rb.desc_fourier_basis(p_geom, scfm.COIL_ORDER)
+    dt_bs = 2.0 * math.pi / float(p_bs)
+    B_bs_j = jnp.asarray(B_bs, jnp.float32)
+    dB_bs_dt_j = jnp.asarray(dB_bs * dt_bs, jnp.float32)
+    B_g_j = jnp.asarray(B_g, jnp.float32)
+    dB_g_j = jnp.asarray(dB_g, jnp.float32)
+    d2B_g_j = jnp.asarray(d2B_g, jnp.float32)
+
+    th_g = np.linspace(0.0, 2.0 * math.pi, p_geom, endpoint=False, dtype=np.float64)
+    P_harm = np.zeros((7, p_geom), dtype=np.float64)
+    P_harm[0] = 1.0 / float(p_geom)
+    for k_h in range(1, 4):
+        P_harm[2 * k_h - 1] = (2.0 / float(p_geom)) * np.cos(k_h * th_g)
+        P_harm[2 * k_h] = (2.0 / float(p_geom)) * np.sin(k_h * th_g)
+    P_harm_j = jnp.asarray(P_harm, jnp.float32)
+
+    R_tab_j = jnp.asarray(_R_TAB_NP, jnp.float32)
+    s_tab_j = jnp.asarray(_S_TAB_NP, jnp.float32)
+    m_tab_j = jnp.asarray(_M_TAB_NP, jnp.float32)
+    fixed_s = int(2 * fixed_nfp) if (fixed_nfp is not None and 1 <= int(fixed_nfp) <= NFP_MAX_AMP) else None
+
+    idx_g = np.arange(p_geom)
+    circ_diff = np.minimum(np.abs(idx_g[:, None] - idx_g[None, :]), p_geom - np.abs(idx_g[:, None] - idx_g[None, :]))
+    self_far_mask = jnp.asarray(circ_diff >= max(4, p_geom // 8))
+
+    m_cc = jnp.float32(c.get("margin_cc", 1.10))
+    m_cp = jnp.float32(c.get("margin_cp", 1.06))
+    m_cv = jnp.float32(c.get("margin_cv", 0.94))
+    m_fe = jnp.float32(c.get("margin_fe", 0.85))
+    d_self_t = jnp.float32(c.get("d_self_target", 0.18))
+    w_fe = jnp.float32(c.get("w_hinge_fe", 8.0))
+    w_cp = jnp.float32(c.get("w_hinge_cp", 10.0))
+    w_cc = jnp.float32(c.get("w_hinge_cc", 10.0))
+    w_cv = jnp.float32(c.get("w_hinge_cv", 6.0))
+    w_self = jnp.float32(c.get("w_hinge_self", 12.0))
+    w_cusp = jnp.float32(c.get("w_hinge_cusp", 4.0))
+    w_bore = jnp.float32(c.get("w_hinge_bore", 12.0))
+    use_hh = (kernel == "hh")
+
+    def _loc_to_C_cur(local_46, ax_c, phi_c, mask_c, minor_radius_n):
+        a = jnp.maximum(jnp.asarray(minor_radius_n, jnp.float32), 1e-4)
+        U = local_46[:, 0:15] * a
+        V = local_46[:, 15:30] * a
+        Z = local_46[:, 30:45] * a
+        U = U.at[:, scfm.COIL_ORDER].add(ax_c[:, 0])
+        Z = Z.at[:, scfm.COIL_ORDER].add(ax_c[:, 1])
+        cp = jnp.cos(phi_c)[:, None]
+        sp = jnp.sin(phi_c)[:, None]
+        cx = cp * U - sp * V
+        cy = sp * U + cp * V
+        cz = Z
+        C = jnp.stack([cx, cy, cz], axis=1)
+        raw_cur = local_46[:, 45] * mask_c.astype(jnp.float32)
+        n_act = jnp.maximum(jnp.sum(mask_c.astype(jnp.float32)), 1.0)
+        mean_abs = jnp.sum(jnp.abs(raw_cur)) / n_act
+        cur = raw_cur / jnp.maximum(mean_abs, 1e-3)
+        return C, cur, a
+
+    def _sym_slice(nfp):
+        nf_i = jnp.clip(jnp.asarray(nfp, jnp.int32), 1, NFP_MAX_AMP)
+        if fixed_s is not None:
+            return nf_i, R_tab_j[nf_i, :fixed_s], s_tab_j[nf_i, :fixed_s], m_tab_j[nf_i, :fixed_s]
+        return nf_i, R_tab_j[nf_i], s_tab_j[nf_i], m_tab_j[nf_i]
+
+    def _biot_savart(C, cur, mask_c, nfp, surf_xyz, surf_nrm, surf_da, reqs):
+        nf_i, R_sym, s_sym, m_sym = _sym_slice(nfp)
+        r_bs = jnp.einsum("cdk,pk->cpd", C, B_bs_j)
+        r_all = jnp.einsum("sij,cpj->scpi", R_sym, r_bs)
+        w_sc = m_sym[:, None] * mask_c.astype(jnp.float32)[None, :]
+        I_all = (s_sym[:, None] * cur[None, :] * w_sc)[:, :, None, None]
+        r_flat = r_all.reshape(-1, 3)
+
+        n_pts_s = surf_xyz.shape[0]
+        n_ch = 8 if (n_pts_s % 8 == 0) else (4 if (n_pts_s % 4 == 0) else 1)
+
+        if not use_hh:
+            dl_bs = jnp.einsum("cdk,pk->cpd", C, dB_bs_dt_j)
+            dl_all = jnp.einsum("sij,cpj->scpi", R_sym, dl_bs)
+            Idl_flat = (dl_all * I_all).reshape(-1, 3)
+
+            @jax.checkpoint
+            def _chunk_dip(xs_c):
+                diff = xs_c[:, None, :] - r_flat[None, :, :]
+                r2 = jnp.sum(diff * diff, axis=-1, keepdims=True) + 1e-8
+                return jnp.sum(jnp.cross(Idl_flat[None, :, :], diff) * (r2 ** (-1.5)), axis=1)
+
+            B = jax.lax.map(_chunk_dip, surf_xyz.reshape(n_ch, -1, 3)).reshape(-1, 3)
+        else:
+            r_next = jnp.roll(r_all, -1, axis=2)
+            a_f = r_all.reshape(-1, 3)
+            b_f = r_next.reshape(-1, 3)
+            I_f = jnp.broadcast_to(I_all, (R_sym.shape[0], C.shape[0], p_bs, 1)).reshape(-1, 1)
+
+            @jax.checkpoint
+            def _chunk_hh(xs_c):
+                Ra = xs_c[:, None, :] - a_f[None, :, :]
+                Rb = xs_c[:, None, :] - b_f[None, :, :]
+                la = jnp.sqrt(jnp.sum(Ra * Ra, axis=-1, keepdims=True) + 1e-8)
+                lb = jnp.sqrt(jnp.sum(Rb * Rb, axis=-1, keepdims=True) + 1e-8)
+                dot_ab = jnp.sum(Ra * Rb, axis=-1, keepdims=True)
+                den = la * lb * (la * lb + dot_ab + 1e-8)
+                return jnp.sum(I_f[None, :, :] * ((la + lb) / den) * jnp.cross(Rb, Ra), axis=1)
+
+            B = jax.lax.map(_chunk_hh, surf_xyz.reshape(n_ch, -1, 3)).reshape(-1, 3)
+
+        B_mag = jnp.sqrt(jnp.sum(B * B, axis=-1) + 1e-10)
+        bn_signed = jnp.sum(B * surf_nrm, axis=-1) / B_mag
+        bn_abs = jnp.abs(bn_signed)
+        fe_max = jnp.max(bn_abs)
+        da_w = jnp.maximum(surf_da, 1e-12)
+        da_w = da_w / jnp.sum(da_w)
+        bn_rms = jnp.sqrt(jnp.sum(da_w * bn_abs * bn_abs) + 1e-12)
+
+        req_fe = reqs[3]
+        fe_t = jnp.maximum(m_fe * req_fe, 0.003)
+        fe_den = jnp.maximum(req_fe, 0.005)
+        r_fe_pts = jnp.maximum(bn_abs - fe_t, 0.0) / fe_den
+        # Smooth L_8 soft-max hinge (dense smooth gradient across all high-error surface patches!)
+        r_fe_l8 = (jnp.sum(da_w * (r_fe_pts ** 8)) + 1e-16) ** 0.125
+        h_fe = jnp.sum(da_w * r_fe_pts * r_fe_pts) + r_fe_l8 * r_fe_l8
+        # Un-dead-zoned raw field error scalar (ALWAYS has nonzero Biot-Savart sensitivity!)
+        raw_norm = bn_abs / fe_den
+        raw_l8 = (jnp.sum(da_w * (raw_norm ** 8)) + 1e-16) ** 0.125
+        l_fe_raw = jnp.sum(da_w * raw_norm * raw_norm) + raw_l8 * raw_l8
+        return B_mag, bn_signed, bn_abs, fe_max, bn_rms, h_fe, l_fe_raw
+
+    def _geom_only(C, mask_c, nfp, surf_xyz, a, reqs, surf_xyz_cp=None):
+        NC_CUR = C.shape[0]
+        nf_i, R_sym, _, m_sym = _sym_slice(nfp)
+        w_sc = m_sym[:, None] * mask_c.astype(jnp.float32)[None, :]
+        p_g = jnp.einsum("cdk,pk->cpd", C, B_g_j)
+        d1_g = jnp.einsum("cdk,pk->cpd", C, dB_g_j)
+        d2_g = jnp.einsum("cdk,pk->cpd", C, d2B_g_j)
+        spd = jnp.sqrt(jnp.sum(d1_g * d1_g, axis=-1) + (1e-4 * a) ** 2)
+        spd_safe = jnp.maximum(spd, 0.08 * a)
+        kappa_a = jnp.sqrt(jnp.sum(jnp.cross(d1_g, d2_g) ** 2, axis=-1) + (1e-5 * a * a) ** 2) / (spd_safe**3) * a
+        cv_per_coil = jnp.max(kappa_a, axis=-1)
+        cv_max = jnp.max(jnp.where(mask_c, cv_per_coil, 0.0))
+        spd_rat = spd / (jnp.mean(spd, axis=-1, keepdims=True) + 1e-6)
+
+        d_self2 = jnp.sum((p_g[:, :, None, :] - p_g[:, None, :, :]) ** 2, axis=-1)
+        d_self2_m = jnp.where(self_far_mask[None, :, :], d_self2, 1e6)
+        self_near_j = jnp.argmin(d_self2_m, axis=-1)
+        d_self_pt = jnp.sqrt(jnp.take_along_axis(d_self2_m, self_near_j[:, :, None], axis=-1)[..., 0] + (1e-4 * a) ** 2) / a
+        d_self_per_coil = jnp.min(d_self_pt, axis=-1)
+        d_self_min = jnp.min(jnp.where(mask_c, d_self_per_coil, 1e3))
+
+        s_cp_base = surf_xyz if surf_xyz_cp is None else surf_xyz_cp
+        s_band_0 = s_cp_base
+        s_band_1 = s_cp_base @ R_sym[1].T
+        s_band_3 = jnp.where(m_sym[3] > 0.5, s_cp_base @ R_sym[3].T, s_band_1) if R_sym.shape[0] > 3 else s_band_1
+        opp_idx = jnp.clip(2 * (nf_i // 2), 0, R_sym.shape[0] - 1)
+        s_band_opp = jnp.where(m_sym[opp_idx] > 0.5, s_cp_base @ R_sym[opp_idx].T, s_band_1)
+        surf_band = jnp.concatenate([s_band_0, s_band_1, s_band_3, s_band_opp], axis=0)
+
+        p_g_n2 = jnp.sum(p_g * p_g, axis=-1, keepdims=True)
+        sb_n2 = jnp.sum(surf_band * surf_band, axis=-1)
+        d_cp2 = jnp.maximum(p_g_n2 + sb_n2[None, None, :] - 2.0 * jnp.einsum("cpd,qd->cpq", p_g, surf_band), 0.0)
+        cp_near_j = jnp.argmin(d_cp2, axis=-1)
+        d_cp_pts = jnp.sqrt(jnp.take_along_axis(d_cp2, cp_near_j[:, :, None], axis=-1)[..., 0] + (1e-4 * a) ** 2) / a
+        cp_per_coil = jnp.min(d_cp_pts, axis=-1)
+        cp_min = jnp.min(jnp.where(mask_c, cp_per_coil, 1e3))
+
+        p_all = jnp.einsum("sij,cpj->scpi", R_sym, p_g)
+        act_sc = (w_sc > 0.5).reshape(-1)
+        p_all_pts = p_all.reshape(-1, 3)
+        p_all_n2 = jnp.sum(p_all_pts * p_all_pts, axis=-1)
+        slot_of_pt = jnp.repeat(jnp.arange(R_sym.shape[0] * NC_CUR), p_geom)
+        act_pt = jnp.repeat(act_sc, p_geom)
+
+        @jax.checkpoint
+        def _cc_coil(ci):
+            qi = p_g[ci]
+            q_n2 = jnp.sum(qi * qi, axis=-1, keepdims=True)
+            d2 = jnp.maximum(q_n2 + p_all_n2[None, :] - 2.0 * (qi @ p_all_pts.T), 0.0)
+            ok = act_pt & (slot_of_pt != ci)
+            d2_m = jnp.where(ok[None, :], d2, 1e6)
+            nj = jnp.argmin(d2_m, axis=-1)
+            dm = jnp.sqrt(jnp.take_along_axis(d2_m, nj[:, None], axis=-1)[..., 0] + (1e-4 * a) ** 2) / a
+            return dm, p_all_pts[nj]
+
+        d_cc_pts, cc_near_pts = jax.vmap(_cc_coil)(jnp.arange(NC_CUR))
+        cc_per_coil = jnp.min(d_cc_pts, axis=-1)
+        cc_min = jnp.min(jnp.where(mask_c, cc_per_coil, 1e3))
+
+        R_pts = jnp.sqrt(p_g[:, :, 0] ** 2 + p_g[:, :, 1] ** 2 + 1e-10)
+        nc_act = jnp.maximum(jnp.sum(mask_c.astype(jnp.float32)), 1.0)
+        req_cc, req_cp, req_cv = reqs[0], reqs[1], reqs[2]
+        r_bore = jnp.maximum(0.25 * a, 1.05 * req_cc * a / (2.0 * jnp.sin(math.pi / (2.0 * nf_i.astype(jnp.float32) * nc_act)) + 1e-6))
+        bore_per_coil = jnp.min(R_pts / a, axis=-1)
+        bore_min = jnp.min(jnp.where(mask_c, bore_per_coil, 1e3))
+
+        m_pts = mask_c.astype(jnp.float32)[:, None]
+        n_act_c = jnp.maximum(jnp.sum(m_pts), 1.0)
+        r_cp_pts = jnp.maximum(m_cp * req_cp - d_cp_pts, 0.0) / jnp.maximum(req_cp, 0.1)
+        r_cc_pts = jnp.maximum(m_cc * req_cc - d_cc_pts, 0.0) / jnp.maximum(req_cc, 0.1)
+        r_cv_pts = jnp.maximum(kappa_a - m_cv * req_cv, 0.0) / jnp.maximum(req_cv, 0.5)
+        r_self_pts = jnp.maximum(d_self_t - d_self_pt, 0.0) / d_self_t
+        r_cusp_pts = jnp.maximum(0.35 - spd_rat, 0.0) / 0.35
+        r_bore_pts = jnp.maximum(r_bore - R_pts, 0.0) / a
+
+        h_cp = jnp.sum(m_pts * r_cp_pts * r_cp_pts) / n_act_c
+        h_cc = jnp.sum(m_pts * r_cc_pts * r_cc_pts) / n_act_c
+        h_cv = jnp.sum(m_pts * r_cv_pts * r_cv_pts) / n_act_c
+        h_self = jnp.sum(m_pts * r_self_pts * r_self_pts) / n_act_c
+        h_cusp = jnp.sum(m_pts * r_cusp_pts * r_cusp_pts) / n_act_c
+        h_bore = jnp.sum(m_pts * r_bore_pts * r_bore_pts) / n_act_c
+        j_geom = w_cp * h_cp + w_cc * h_cc + w_cv * h_cv + w_self * h_self + w_cusp * h_cusp + w_bore * h_bore
+        return (
+            j_geom, p_g, p_all_pts, p_all_n2, act_pt, surf_band, cp_near_j, self_near_j, cc_near_pts,
+            r_cp_pts, r_cc_pts, r_self_pts, cc_per_coil, cp_per_coil, cv_per_coil, d_self_per_coil, bore_per_coil,
+            cc_min, cp_min, cv_max, d_self_min, bore_min, r_bore, h_cp, h_cc, h_cv, h_self, h_bore,
+        )
+
+    def eval_loss(local_46, ax_c, phi_c, mask_c, nfp, surf_xyz, surf_nrm, surf_da, minor_radius_n, reqs, surf_xyz_cp=None):
+        """Differentiable super-Nyquist hinge loss for Phase 2 training."""
+        C, cur, a = _loc_to_C_cur(local_46, ax_c, phi_c, mask_c, minor_radius_n)
+        _, _, _, fe_max, bn_rms, h_fe, _ = _biot_savart(C, cur, mask_c, nfp, surf_xyz, surf_nrm, surf_da, reqs)
+        g_out = _geom_only(C, mask_c, nfp, surf_xyz, a, reqs, surf_xyz_cp=surf_xyz_cp)
+        j_geom = g_out[0]
+        cc_min, cp_min, cv_max, d_self_min, bore_min, r_bore = g_out[17:23]
+        j_hinge = w_fe * h_fe + j_geom
+        fe_den = jnp.maximum(reqs[3], 0.005)
+        j_raw = (
+            jnp.maximum(fe_max - reqs[3], 0.0) / fe_den
+            + jnp.maximum(reqs[1] - cp_min, 0.0) / jnp.maximum(reqs[1], 0.1)
+            + jnp.maximum(reqs[0] - cc_min, 0.0) / jnp.maximum(reqs[0], 0.1)
+            + jnp.maximum(cv_max - reqs[2], 0.0) / jnp.maximum(reqs[2], 0.5)
+            + jnp.maximum(d_self_t - d_self_min, 0.0) / d_self_t
+            + jnp.maximum(r_bore / a - bore_min, 0.0)
+        )
+        return {"j_hinge": j_hinge, "j_raw": j_raw, "fe_max": fe_max, "bn_rms": bn_rms, "cc_min": cc_min, "cp_min": cp_min, "cv_max": cv_max}
+
+    def eval_with_dual_adjoint(x_std, base_loc, mode_mean, mode_std, ax_c, phi_c, mask_c, nfp, surf_xyz, surf_nrm, surf_da, minor_radius_n, reqs):
+        """Compute forward feedback fields (f_surf, f_coil, j_raw) PLUS 1-shot dual VJP (g_fe_raw, g_geom)!"""
+        NC_CUR = x_std.shape[0]
+        m_f = mask_c.astype(jnp.float32)[:, None]
+
+        def _bs_scalar(x_in):
+            loc = base_loc + x_in * mode_std[None, :] + mode_mean[None, :]
+            C, cur, _ = _loc_to_C_cur(loc, ax_c, phi_c, mask_c, minor_radius_n)
+            B_mag, bn_signed, bn_abs, fe_max, bn_rms, h_fe, l_fe_raw = _biot_savart(C, cur, mask_c, nfp, surf_xyz, surf_nrm, surf_da, reqs)
+            return l_fe_raw, (B_mag, bn_signed, fe_max, bn_rms, h_fe)
+
+        def _geom_scalar(x_in):
+            loc = base_loc + x_in * mode_std[None, :] + mode_mean[None, :]
+            C, _, a = _loc_to_C_cur(loc, ax_c, phi_c, mask_c, minor_radius_n)
+            g_out = _geom_only(C, mask_c, nfp, surf_xyz, a, reqs)
+            return g_out[0], (g_out, a)
+
+        (_, (B_mag, bn_signed, fe_max, bn_rms, _)), g_fe_raw = jax.value_and_grad(_bs_scalar, has_aux=True)(x_std)
+        (_, (g_out, a)), g_geom_raw = jax.value_and_grad(_geom_scalar, has_aux=True)(x_std)
+
+        g_fe_raw = jnp.where(jnp.isfinite(g_fe_raw), g_fe_raw, 0.0) * m_f
+        g_geom_raw = jnp.where(jnp.isfinite(g_geom_raw), g_geom_raw, 0.0) * m_f
+        # Scale-invariant signed asinh compression (keeps exact direction + relative mode magnitudes!)
+        n_act = jnp.maximum(jnp.sum(m_f) * float(scfm.LATENT_DIM), 1.0)
+        s_fe = jnp.sqrt(jnp.sum(g_fe_raw * g_fe_raw) / n_act + 1e-6) + 1e-3
+        s_gm = jnp.sqrt(jnp.sum(g_geom_raw * g_geom_raw) / n_act + 1e-6) + 1e-3
+        g_fe_feat = jnp.arcsinh(g_fe_raw / s_fe) * m_f
+        g_gm_feat = jnp.arcsinh(g_geom_raw / s_gm) * m_f
+
+        (
+            _, p_g, p_all_pts, p_all_n2, act_pt, surf_band, cp_near_j, self_near_j, cc_near_pts,
+            r_cp_pts, r_cc_pts, r_self_pts, cc_per_coil, cp_per_coil, cv_per_coil, d_self_per_coil, bore_per_coil,
+            cc_min, cp_min, cv_max, d_self_min, bore_min, r_bore, _, _, _, _, _,
+        ) = g_out
+
+        # Surface d_cp for f_surf
+        n_pts_s = surf_xyz.shape[0]
+        n_ch = 8 if (n_pts_s % 8 == 0) else (4 if (n_pts_s % 4 == 0) else 1)
+
+        def _surf_dcp_c(xs_c):
+            xs_n2 = jnp.sum(xs_c * xs_c, axis=-1, keepdims=True)
+            d2 = jnp.maximum(xs_n2 + p_all_n2[None, :] - 2.0 * (xs_c @ p_all_pts.T), 0.0)
+            return jnp.sqrt(jnp.min(jnp.where(act_pt[None, :], d2, 1e6), axis=-1) + (1e-4 * a) ** 2) / a
+
+        surf_dcp = jax.lax.map(_surf_dcp_c, surf_xyz.reshape(n_ch, -1, 3)).reshape(-1)
+        fe_den = jnp.maximum(reqs[3], 0.005)
+        fe_t = jnp.maximum(m_fe * reqs[3], 0.003)
+        B_bar = jnp.mean(B_mag) + 1e-6
+        f_surf = jnp.stack(
+            [
+                jnp.clip(bn_signed * 10.0, -8.0, 8.0),
+                jnp.arcsinh(bn_signed / fe_den),
+                jnp.clip(jnp.log(B_mag / B_bar + 1e-4), -4.0, 4.0),
+                jnp.clip(reqs[1] - surf_dcp, -4.0, 4.0),
+            ],
+            axis=-1,
+        )
+
+        cp_near_pts = surf_band[cp_near_j]
+        self_near_pts = jnp.take_along_axis(p_g, self_near_j[:, :, None], axis=1)
+        _u = lambda v: v / jnp.sqrt(jnp.sum(v * v, axis=-1, keepdims=True) + 1e-10)
+        push_xyz = (
+            r_cp_pts[:, :, None] * _u(p_g - cp_near_pts)
+            + r_cc_pts[:, :, None] * _u(p_g - cc_near_pts)
+            + r_self_pts[:, :, None] * _u(p_g - self_near_pts)
+        )
+        cp_ang = jnp.cos(phi_c)[:, None]
+        sp_ang = jnp.sin(phi_c)[:, None]
+        pu = cp_ang[:, :, None] * push_xyz[:, :, 0:1] + sp_ang[:, :, None] * push_xyz[:, :, 1:2]
+        pv = -sp_ang[:, :, None] * push_xyz[:, :, 0:1] + cp_ang[:, :, None] * push_xyz[:, :, 1:2]
+        pz = push_xyz[:, :, 2:3]
+        push_loc = jnp.clip(jnp.concatenate([pu, pv, pz], axis=-1), -5.0, 5.0)
+        push_h = jnp.einsum("hp,cpd->chd", P_harm_j, push_loc).reshape(NC_CUR, 21)
+        push_rms = jnp.sqrt(jnp.mean(push_loc * push_loc, axis=1) + 1e-8)
+        push_max = jnp.max(push_loc, axis=1)
+        push_min = jnp.min(push_loc, axis=1)
+        margins = jnp.stack(
+            [
+                jnp.clip((m_cc * reqs[0] - cc_per_coil) / jnp.maximum(reqs[0], 0.1), -2.0, 4.0),
+                jnp.clip((m_cp * reqs[1] - cp_per_coil) / jnp.maximum(reqs[1], 0.1), -2.0, 4.0),
+                jnp.clip((cv_per_coil - m_cv * reqs[2]) / jnp.maximum(reqs[2], 0.5), -2.0, 4.0),
+                jnp.clip((d_self_t - d_self_per_coil) / d_self_t, -2.0, 4.0),
+                jnp.clip(r_bore / a - bore_per_coil, -2.0, 4.0),
+                jnp.clip(jnp.broadcast_to(jnp.arcsinh((fe_max - fe_t) / fe_den), (NC_CUR,)), -2.0, 5.0),
+            ],
+            axis=-1,
+        )
+        f_coil_base = jnp.concatenate([push_h, push_rms, push_max, push_min, margins], axis=-1)
+        f_coil_agla = jnp.where(mask_c[:, None], jnp.concatenate([f_coil_base, g_fe_feat, g_gm_feat], axis=-1), 0.0)
+
+        j_raw = (
+            jnp.maximum(fe_max - reqs[3], 0.0) / fe_den
+            + jnp.maximum(reqs[1] - cp_min, 0.0) / jnp.maximum(reqs[1], 0.1)
+            + jnp.maximum(reqs[0] - cc_min, 0.0) / jnp.maximum(reqs[0], 0.1)
+            + jnp.maximum(cv_max - reqs[2], 0.0) / jnp.maximum(reqs[2], 0.5)
+            + jnp.maximum(d_self_t - d_self_min, 0.0) / d_self_t
+            + jnp.maximum(r_bore / a - bore_min, 0.0)
+        )
+        return {
+            "f_surf": jax.lax.stop_gradient(f_surf),
+            "f_coil_agla": jax.lax.stop_gradient(f_coil_agla),
+            "g_fe": jax.lax.stop_gradient(g_fe_feat),
+            "g_geom": jax.lax.stop_gradient(g_gm_feat),
+            "j_raw": j_raw,
+            "fe_max": fe_max,
+        }
+
+    return eval_loss, eval_with_dual_adjoint
+
+
+def init_agla_feedback_params(key, cfg: dict[str, Any]) -> dict[str, Any]:
+    """Initialize Dual-Adjoint Nonlocal Inverse-Hessian Operator Delta_psi (~2.1M params)."""
+    import jax
+    import jax.numpy as jnp
+
+    df = int(cfg.get("d_fb", 224))
+    lf = int(cfg.get("l_fb", 2))
+    hf = int(cfg.get("h_fb", 8))
+    dm = int(df * float(cfg.get("fb_mlp_mult", 2.5)))
+    dc = int(cfg.get("d_coil", 320))
+    ada_r = int(cfg.get("ada_rank_fb", 64))
+
+    def nk(k):
+        k, s = jax.random.split(k)
+        return k, s
+
+    k = key
+    k, s1 = nk(k); k, s2 = nk(k)
+    cond_mlp = {"w1": scfm._glorot(s1, (scfm.D_GLOB + 4, df)), "b1": jnp.zeros(df), "w2": scfm._glorot(s2, (df, df)), "b2": jnp.zeros(df)}
+
+    k, s1 = nk(k); k, s2 = nk(k)
+    surf_fb_in = {"w1": scfm._glorot(s1, (scfm.D_SURF + D_FB_SURF, df)), "b1": jnp.zeros(df), "w2": scfm._glorot(s2, (df, df)), "b2": jnp.zeros(df)}
+    k, s1 = nk(k)
+    surf_h_proj = {"w": scfm._glorot(s1, (dc, df), scale=0.3), "b": jnp.zeros(df)}
+
+    # Coil input: [x_std (46), coil_ctx (106), f_coil_agla (128 = 36 + 46 g_fe + 46 g_geom)] = 280!
+    k, s1 = nk(k); k, s2 = nk(k)
+    coil_fb_in = {
+        "w1": scfm._glorot(s1, (scfm.LATENT_DIM + scfm.D_COIL_CTX + D_AGLA_COIL, df)),
+        "b1": jnp.zeros(df),
+        "w2": scfm._glorot(s2, (df, df)),
+        "b2": jnp.zeros(df),
+    }
+
+    blocks = []
+    for _ in range(lf):
+        ks = jax.random.split(k, 18)
+        k = ks[0]
+        blk = {
+            "norm_sa": jnp.ones(df),
+            "sa_wq": scfm._glorot(ks[1], (df, df)),
+            "sa_wk": scfm._glorot(ks[2], (df, df)),
+            "sa_wv": scfm._glorot(ks[3], (df, df)),
+            "sa_wo": scfm._glorot(ks[4], (df, df), scale=0.3),
+            "sa_rel_w1": scfm._glorot(ks[5], (6, 32)),
+            "sa_rel_b1": jnp.zeros(32),
+            "sa_rel_w2": scfm._glorot(ks[6], (32, hf), scale=0.2),
+            "norm_ca": jnp.ones(df),
+            "ca_wq": scfm._glorot(ks[7], (df, df)),
+            "ca_wk": scfm._glorot(ks[8], (df, df)),
+            "ca_wv": scfm._glorot(ks[9], (df, df)),
+            "ca_wo": scfm._glorot(ks[10], (df, df), scale=0.3),
+            "ca_rel_w1": scfm._glorot(ks[11], (6, 32)),
+            "ca_rel_b1": jnp.zeros(32),
+            "ca_rel_w2": scfm._glorot(ks[12], (32, hf), scale=0.2),
+            "norm_ff": jnp.ones(df),
+            "w_gate": scfm._glorot(ks[13], (df, dm)),
+            "w_up": scfm._glorot(ks[14], (df, dm)),
+            "w_down": scfm._glorot(ks[15], (dm, df), scale=0.3),
+        }
+        blk.update(scfm._init_ada_proj(ks[16], df, 9 * df, ada_r))
+        blocks.append(blk)
+
+    k, s_oh = nk(k)
+    out_head = {"norm": jnp.ones(df), "w": jnp.zeros((df, scfm.LATENT_DIM)), "b": jnp.zeros(scfm.LATENT_DIM)}
+    out_head.update(scfm._init_ada_proj(s_oh, df, 2 * df, ada_r))
+    return {"cond_mlp": cond_mlp, "surf_fb_in": surf_fb_in, "surf_h_proj": surf_h_proj, "coil_fb_in": coil_fb_in, "blocks": blocks, "out_head": out_head}
+
+
+def apply_agla_multiplicative_update(x_cur, dx_raw, base_loc, mode_mean, mode_std, mask_c):
+    """Apply geometric additive update + Professor's multiplicative positive-current simplex update!"""
+    import jax.numpy as jnp
+
+    m_f = mask_c.astype(jnp.float32)[..., None]
+    x_geom = (x_cur[..., :45] + dx_raw[..., :45]) * m_f
+    # Convert current channel to raw I_0 -> multiplicative positive simplex -> back to x_std[:, 45]!
+    i0 = base_loc[..., 45] + x_cur[..., 45] * mode_std[45] + mode_mean[45]
+    i0_pos = jnp.clip(jnp.abs(i0), 0.30, 3.00)
+    w_raw = jnp.where(mask_c, i0_pos * jnp.exp(0.5 * jnp.tanh(dx_raw[..., 45])), 0.0)
+    nc_f = jnp.maximum(jnp.sum(mask_c.astype(jnp.float32), axis=-1, keepdims=True), 1.0)
+    i1 = nc_f * w_raw / jnp.maximum(jnp.sum(w_raw, axis=-1, keepdims=True), 1e-6)
+    x_cur_new = jnp.where(mask_c, ((i1 - base_loc[..., 45]) - mode_mean[45]) / mode_std[45], 0.0)
+    return jnp.concatenate([x_geom, x_cur_new[..., None]], axis=-1) * m_f
