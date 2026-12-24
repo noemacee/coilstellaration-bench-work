@@ -911,7 +911,7 @@ def _eval_agla_suite_proc(args) -> int:
                     "sym": True,
                     "minor_radius": float(ev["minor_radius"]),
                     "category": str(inst.category),
-                    "mean_length_over_a": ev.get("mean_length_over_a"),
+                    "mean_length_over_a": ev.get("planarity", {}).get("mean_length_over_a"),
                 })
             all_evals[i_idx] = ev_list
         res = rb.compute_pass_at_k_and_diversity(all_evals)

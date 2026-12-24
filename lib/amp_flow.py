@@ -2041,7 +2041,7 @@ def make_agla_physics_and_adjoint_engine(
                 lb = jnp.sqrt(jnp.sum(Rb * Rb, axis=-1, keepdims=True) + 1e-8)
                 dot_ab = jnp.sum(Ra * Rb, axis=-1, keepdims=True)
                 den = la * lb * (la * lb + dot_ab + 1e-8)
-                return jnp.sum(I_f[None, :, :] * ((la + lb) / den) * jnp.cross(Rb, Ra), axis=1)
+                return jnp.sum(I_f[None, :, :] * ((la + lb) / den) * jnp.cross(Ra, Rb), axis=1)
 
             B = jax.lax.map(_chunk_hh, surf_xyz.reshape(n_ch, -1, 3)).reshape(-1, 3)
 
