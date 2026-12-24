@@ -985,12 +985,15 @@ def eval_agla_orchestrator(args) -> int:
     cpu_ms = _time_agla_1core_cpu(Path(args.ckpt), fb_steps=args.fb_steps, use_early_1pass=use_1p)
     print(f"[AGLA EVAL {args.tag}] 1-core pinned CPU = {cpu_ms:.2f} ms", flush=True)
 
-    suites = ["id_60", "ood_q0", "ood_q1", "ood_q2", "ood_q3", "alien_3", "holdout_30"]
+    suites = ["holdout_30", "id_60", "ood_q0", "ood_q3", "ood_q2", "ood_q1", "alien_3"]
+    solo_suites: list[str] = []
     if args.mode == "eval_full_v11":
-        suites += ["id_pass_k", "id_tier_a", "ood_tier_a_q0", "ood_tier_a_q1", "ood_tier_a_q2", "ood_tier_a_q3", "tier_b", "envelope_q0", "envelope_q1"]
+        suites = ["id_pass_k", "holdout_30", "id_tier_a", "ood_tier_a_q0", "ood_tier_a_q1", "ood_tier_a_q2", "ood_tier_a_q3", "envelope_q0", "envelope_q1", "id_60", "ood_q0", "ood_q3", "ood_q2", "ood_q1", "alien_3"]
+        solo_suites = ["tier_b"]
 
     parts: dict[str, Any] = {}
-    for sk in suites:
+    pending: list[tuple[str, Path, list[str]]] = []
+    for sk in suites + solo_suites:
         sp = out_p.parent / f"{args.tag}_{sk}.json"
         if args.resume and sp.exists() and sp.stat().st_size > 64:
             print(f"  [RESUME] Reusing {sp}", flush=True)
@@ -1008,6 +1011,40 @@ def eval_agla_orchestrator(args) -> int:
             cmd.append("--no-early-1pass")
         if args.with_desc:
             cmd.append("--with-desc")
+        pending.append((sk, sp, cmd))
+
+    par_pending = [x for x in pending if x[0] not in solo_suites]
+    solo_pending = [x for x in pending if x[0] in solo_suites]
+    max_par = max(1, int(args.max_parallel))
+    if par_pending:
+        # Run accuracy-only subprocesses in parallel (XLA_PYTHON_CLIENT_PREALLOCATE=false avoids VRAM reservation conflicts!)
+        sub_env = os.environ.copy()
+        if max_par > 1:
+            sub_env["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
+        active: list[tuple[str, Path, subprocess.Popen]] = []
+        queue = list(par_pending)
+        while queue or active:
+            while queue and len(active) < max_par:
+                sk, sp, cmd = queue.pop(0)
+                print(f"  [SPAWN {sk}] launching (active={len(active)+1}/{max_par})", flush=True)
+                active.append((sk, sp, subprocess.Popen(cmd, cwd=str(REPO_DIR), env=sub_env)))
+            still = []
+            for sk, sp, proc in active:
+                rc = proc.poll()
+                if rc is None:
+                    still.append((sk, sp, proc))
+                else:
+                    if rc != 0 or not sp.exists():
+                        for _, _, p_rem in still:
+                            p_rem.terminate()
+                        raise RuntimeError(f"AGLA eval failed on {sk} (rc={rc})")
+                    parts[sk] = json.loads(sp.read_text(encoding="utf-8"))
+                    print(f"  [DONE {sk}] -> {sp.name}", flush=True)
+            active = still
+            if active:
+                time.sleep(1.0)
+    for sk, sp, cmd in solo_pending:
+        print(f"  [SOLO {sk}] running uncontested for clean optimizer timing...", flush=True)
         proc = subprocess.run(cmd, cwd=str(REPO_DIR))
         if proc.returncode != 0 or not sp.exists():
             raise RuntimeError(f"AGLA eval failed on {sk} (rc={proc.returncode})")
@@ -1112,6 +1149,7 @@ def main() -> int:
     parser.add_argument("--no-early-1pass", action="store_true")
     parser.add_argument("--with-desc", action="store_true")
     parser.add_argument("--desc-maxiter", type=int, default=400)
+    parser.add_argument("--max-parallel", type=int, default=4)
     parser.add_argument("--single-suite", type=str, default="")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--force", action="store_true")
