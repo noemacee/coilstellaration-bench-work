@@ -657,7 +657,9 @@ def train_agla(args) -> int:
         # Dual-Adjoint feedback steps (M=1 or M=2) with stop_gradient on dual VJP features!
         x_cur = x_late
         for s_i in range(fb_steps):
-            ev_adj = jax.vmap(eval_adj_ckpt)(jax.lax.stop_gradient(x_cur), base_b, mode_mean, mode_std, axc, phi, msk, nfp, sxyz, snrm, sda, a_b, reqs_b)
+            ev_adj = jax.vmap(eval_adj_ckpt, in_axes=(0, 0, None, None, 0, 0, 0, 0, 0, 0, 0, 0, 0))(
+                jax.lax.stop_gradient(x_cur), base_b, mode_mean, mode_std, axc, phi, msk, nfp, sxyz, snrm, sda, a_b, reqs_b
+            )
             dx = af.apply_amp_feedback_step(
                 pt["fb"], x_cur, ev_adj["f_surf"], ev_adj["f_coil_agla"],
                 sf, sxyz, sze, ctx_c, axc, phi, msk, nfp, a_b, glob_b, s_i, cfg, surf_h_enc=sh_l,
