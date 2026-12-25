@@ -103,10 +103,15 @@ def make_agla_predictor(
     tighten_loose_reqs: bool = True,
     use_early_1pass: bool | None = None,
     k_select: int = 1,
+    temp_z0: float = 1.0,
+    fp32_exact: bool = True,
 ):
-    """Build exact JIT predictor for AGLA-Flow (Iter 1: 4+2 Euler + Dual-Adjoint M=1; Iter 2: 1+2 + M=1/2!)."""
+    """Build exact JIT predictor for AGLA-Flow (supports v1/v2 dual-encoder AND v2.5 shared single surface encoder!)."""
     import jax
     import jax.numpy as jnp
+
+    if fp32_exact:
+        jax.config.update("jax_default_matmul_precision", "highest")
 
     with ckpt_path.open("rb") as f:
         ckpt = pickle.load(f)
@@ -117,8 +122,9 @@ def make_agla_predictor(
     n_late = int(cfg.get("n_late", 2))
     has_1p = ("params_early_1pass" in ckpt) and (ckpt["params_early_1pass"] is not None)
     do_1p = has_1p if use_early_1pass is None else bool(use_early_1pass and has_1p)
+    shared_enc = bool(cfg.get("shared_surf_encoder", False)) and do_1p
 
-    p_early = jax.tree_util.tree_map(lambda x: jnp.asarray(x, jnp.float32), ckpt["params_early"])
+    p_early = jax.tree_util.tree_map(lambda x: jnp.asarray(x, jnp.float32), ckpt["params_early"]) if (not do_1p) else None
     p_early_1p = jax.tree_util.tree_map(lambda x: jnp.asarray(x, jnp.float32), ckpt["params_early_1pass"]) if do_1p else None
     p_late = jax.tree_util.tree_map(lambda x: jnp.asarray(x, jnp.float32), ckpt["params_late"])
     p_fb = jax.tree_util.tree_map(lambda x: jnp.asarray(x, jnp.float32), ckpt["params_fb"])
@@ -150,11 +156,21 @@ def make_agla_predictor(
             msk_k = jnp.broadcast_to(msk[None], (K,) + msk.shape)
             nfp_k = jnp.full((K,), nfp_i, jnp.int32)
 
-            # 1. Early multi-basin trajectory: t = 0 -> t_cut (either 1-pass distilled OR 4 frozen Euler steps!)
+            # Encode late surface ONCE (shared by early 1-pass in v2.5, late ODE, and Delta_psi!)
+            sh_l1, cd_l1 = scfm.encode_surface(p_late, sf_enc, glob_c, cfg)
+            kv_l1 = scfm.precompute_ca_kv(p_late, sh_l1, cfg)
+            kv_l = [(jnp.broadcast_to(kc_[None], (K,) + kc_.shape), jnp.broadcast_to(vc_[None], (K,) + vc_.shape)) for kc_, vc_ in kv_l1]
+            sh_l = jnp.broadcast_to(sh_l1[None], (K,) + sh_l1.shape)
+            cd_l = jnp.broadcast_to(cd_l1[None], (K,) + cd_l1.shape)
+
+            # 1. Early multi-basin trajectory: t = 0 -> t_cut (1-pass shared-encoder / standalone OR 4 frozen Euler steps!)
             if do_1p:
-                sh_e1, cd_e1 = scfm.encode_surface(p_early_1p, sf_enc, glob_c, cfg)
-                sh_e = jnp.broadcast_to(sh_e1[None], (K,) + sh_e1.shape)
-                cd_e = jnp.broadcast_to(cd_e1[None], (K,) + cd_e1.shape)
+                if shared_enc:
+                    sh_e, cd_e = sh_l, cd_l
+                else:
+                    sh_e1, cd_e1 = scfm.encode_surface(p_early_1p, sf_enc, glob_c, cfg)
+                    sh_e = jnp.broadcast_to(sh_e1[None], (K,) + sh_e1.shape)
+                    cd_e = jnp.broadcast_to(cd_e1[None], (K,) + cd_e1.shape)
                 z0_m = z0 * msk_k[:, :, None]
                 v_e = scfm.predict_velocity(p_early_1p, sh_e, sze_k, cd_e, z0_m, jnp.zeros((K,), jnp.float32), ctx_k, phi_k, msk_k, nfp_k, cfg)
                 x_mid = (z0_m + jnp.float32(t_cut) * v_e) * msk_k[:, :, None]
@@ -171,11 +187,6 @@ def make_agla_predictor(
                 )
 
             # 2. Physics-aligned late ODE: t = t_cut -> 1.0 (2 Euler steps with cached K/V!)
-            sh_l1, cd_l1 = scfm.encode_surface(p_late, sf_enc, glob_c, cfg)
-            kv_l1 = scfm.precompute_ca_kv(p_late, sh_l1, cfg)
-            kv_l = [(jnp.broadcast_to(kc_[None], (K,) + kc_.shape), jnp.broadcast_to(vc_[None], (K,) + vc_.shape)) for kc_, vc_ in kv_l1]
-            sh_l = jnp.broadcast_to(sh_l1[None], (K,) + sh_l1.shape)
-            cd_l = jnp.broadcast_to(cd_l1[None], (K,) + cd_l1.shape)
             dt_l = jnp.float32((1.0 - t_cut) / float(n_late))
             x_cur, _ = jax.lax.scan(
                 lambda x, i: ((x + dt_l * scfm.predict_velocity(p_late, sh_l, sze_k, cd_l, x, jnp.full((K,), t_cut + i * dt_l), ctx_k, phi_k, msk_k, nfp_k, cfg, ca_kv_cache=kv_l)) * msk_k[:, :, None], None),
@@ -189,21 +200,50 @@ def make_agla_predictor(
             axc_k = jnp.broadcast_to(axc[None], (K,) + axc.shape)
             a_k = jnp.full((K,), a_n, jnp.float32)
             g_k = jnp.broadcast_to(glob_c[None], (K,) + glob_c.shape)
-            sh_b = sh_l if n_fb_pts == scfm.N_SURF else None
+            # Fix nc >= 7 surf_h_enc drop: linearly interpolate sh_l along toroidal ze axis from 16 -> n_ze_fb!
+            if n_fb_pts == scfm.N_SURF:
+                sh_b = sh_l
+            else:
+                n_ze_fb_i = n_fb_pts // 16
+                sh_grid = sh_l.reshape(K, 16, 16, sh_l.shape[-1])
+                sh_b = jax.image.resize(sh_grid, (K, n_ze_fb_i, 16, sh_l.shape[-1]), method="linear").reshape(K, n_fb_pts, sh_l.shape[-1])
 
             fe_last = jnp.zeros((K,), jnp.float32)
-            for s_i in range(fb_steps):
-                ev = jax.vmap(lambda x1: eval_adj_fn(x1, base_1, mode_mean, mode_std, axc, phi, msk, nfp_i, sxyz_fb, snrm_fb, sda_fb, a_n, reqs_j))(x_cur)
-                fe_last = ev["fe_max"]
-                dx = af.apply_amp_feedback_step(
-                    p_fb, x_cur, ev["f_surf"], ev["f_coil_agla"], sf_fb_k, sxyz_k, sze_fb_k,
-                    ctx_k, axc_k, phi_k, msk_k, nfp_k, a_k, g_k, s_i, cfg, surf_h_enc=sh_b,
-                )
-                x_cand = af.apply_agla_multiplicative_update(x_cur, dx, base_1[None], mode_mean, mode_std, msk_k)
-                if skip_if_feasible:
-                    x_cur = jnp.where((ev["j_raw"] > 1e-6)[:, None, None], x_cand, x_cur)
-                else:
-                    x_cur = x_cand
+            if K == 1 and skip_if_feasible and fb_steps >= 2:
+                # True jax.lax.cond early-exit: skip remaining adjoint+Delta_psi passes on CPU when already feasible!
+                ev0 = jax.vmap(lambda x1: eval_adj_fn(x1, base_1, mode_mean, mode_std, axc, phi, msk, nfp_i, sxyz_fb, snrm_fb, sda_fb, a_n, reqs_j))(x_cur)
+
+                def _do_fb_chain(xc_in):
+                    dx0 = af.apply_amp_feedback_step(
+                        p_fb, xc_in, ev0["f_surf"], ev0["f_coil_agla"], sf_fb_k, sxyz_k, sze_fb_k,
+                        ctx_k, axc_k, phi_k, msk_k, nfp_k, a_k, g_k, 0, cfg, surf_h_enc=sh_b,
+                    )
+                    x1 = af.apply_agla_multiplicative_update(xc_in, dx0, base_1[None], mode_mean, mode_std, msk_k)
+                    ev1 = jax.vmap(lambda x1_: eval_adj_fn(x1_, base_1, mode_mean, mode_std, axc, phi, msk, nfp_i, sxyz_fb, snrm_fb, sda_fb, a_n, reqs_j))(x1)
+
+                    def _do_step1(x1_in):
+                        dx1 = af.apply_amp_feedback_step(
+                            p_fb, x1_in, ev1["f_surf"], ev1["f_coil_agla"], sf_fb_k, sxyz_k, sze_fb_k,
+                            ctx_k, axc_k, phi_k, msk_k, nfp_k, a_k, g_k, 1, cfg, surf_h_enc=sh_b,
+                        )
+                        return af.apply_agla_multiplicative_update(x1_in, dx1, base_1[None], mode_mean, mode_std, msk_k), ev1["fe_max"]
+
+                    return jax.lax.cond(ev1["j_raw"][0] > 1e-6, _do_step1, lambda z: (z, ev1["fe_max"]), x1)
+
+                x_cur, fe_last = jax.lax.cond(ev0["j_raw"][0] > 1e-6, _do_fb_chain, lambda z: (z, ev0["fe_max"]), x_cur)
+            else:
+                for s_i in range(fb_steps):
+                    ev = jax.vmap(lambda x1: eval_adj_fn(x1, base_1, mode_mean, mode_std, axc, phi, msk, nfp_i, sxyz_fb, snrm_fb, sda_fb, a_n, reqs_j))(x_cur)
+                    fe_last = ev["fe_max"]
+                    dx = af.apply_amp_feedback_step(
+                        p_fb, x_cur, ev["f_surf"], ev["f_coil_agla"], sf_fb_k, sxyz_k, sze_fb_k,
+                        ctx_k, axc_k, phi_k, msk_k, nfp_k, a_k, g_k, s_i, cfg, surf_h_enc=sh_b,
+                    )
+                    x_cand = af.apply_agla_multiplicative_update(x_cur, dx, base_1[None], mode_mean, mode_std, msk_k)
+                    if skip_if_feasible:
+                        x_cur = jnp.where((ev["j_raw"] > 1e-6)[:, None, None], x_cand, x_cur)
+                    else:
+                        x_cur = x_cand
 
             loc = base_1[None] + x_cur * mode_std[None, None] + mode_mean[None, None]
             # Drop redundant final ev_f when K==1 (saves ~12 ms 1c CPU!); only score when K > 1 for best-of-K!
@@ -239,7 +279,7 @@ def make_agla_predictor(
         glob_c = scfm.make_global_cond(rq, cl["minor_radius_n"], int(nfp), int(ncoils), cl["max_elong"])
 
         fn = _get_fn(int(K), int(nfp), nc_buf, int(cl_fb["surf_xyz"].shape[0]))
-        z0_act = jax.random.normal(jax.random.PRNGKey(int(seed)), (int(K), int(ncoils), scfm.LATENT_DIM), jnp.float32)
+        z0_act = jnp.float32(temp_z0) * jax.random.normal(jax.random.PRNGKey(int(seed)), (int(K), int(ncoils), scfm.LATENT_DIM), jnp.float32)
         z0 = z0_act if nc_buf == int(ncoils) else jnp.zeros((int(K), nc_buf, scfm.LATENT_DIM), jnp.float32).at[:, :ncoils, :].set(z0_act)
         loc_k, sc_k = fn(
             jnp.asarray(cl["surf_feats"]), jnp.asarray(cl["surf_ze"]),
@@ -435,29 +475,49 @@ def train_agla(args) -> int:
     import optax
 
     t0 = time.time()
-    is_hardtail = (args.mode == "train_iter2_fast")
+    is_hardtail = (args.mode in ("train_iter2_fast", "train_v25_cleanup"))
+    is_v25 = (args.mode == "train_v25_cleanup")
+    SURF_ENC_KEYS = ("glob_enc", "glob_dec", "surf_in", "surf_blocks", "surf_to_coil")
+    COIL_DEC_KEYS = ("time_mlp", "coil_in", "coil_blocks", "out_head")
     print(f"[AGLA-Flow] Mode={args.mode} | steps={args.steps} batch={args.batch_size} ood_frac={args.ood_frac} mu_prox={args.mu_prox}", flush=True)
 
+    p_late_surf_frozen = None
     if args.init_agla_ckpt and Path(args.init_agla_ckpt).exists():
         with Path(args.init_agla_ckpt).open("rb") as f:
             prev = pickle.load(f)
         cfg = dict(prev["cfg"])
         p_early = jax.tree_util.tree_map(lambda x: jnp.asarray(x, jnp.float32), prev["params_early"])
-        p_train = {
-            "late": jax.tree_util.tree_map(lambda x: jnp.asarray(x, jnp.float32), prev["params_late"]),
-            "fb": jax.tree_util.tree_map(lambda x: jnp.asarray(x, jnp.float32), prev["params_fb"]),
-        }
-        mode_mean = jnp.asarray(prev["mode_mean"], jnp.float32)
-        mode_std = jnp.asarray(prev["mode_std"], jnp.float32)
-        if is_hardtail:
-            # Professor + Postdoc Round 2 surgical fe-wall weights (preserving cc/cp/cv & multi-basin diversity!)
-            cfg["w_hinge_fe"] = 16.0
+        p_late_full = jax.tree_util.tree_map(lambda x: jnp.asarray(x, jnp.float32), prev["params_late"])
+        if is_v25:
+            # Freeze p_late's single surface encoder so shared 1-pass early & late decoders stay 100% aligned!
+            p_late_surf_frozen = {k: p_late_full[k] for k in SURF_ENC_KEYS}
+            p_train = {
+                "late": {k: p_late_full[k] for k in COIL_DEC_KEYS},
+                "fb": jax.tree_util.tree_map(lambda x: jnp.asarray(x, jnp.float32), prev["params_fb"]),
+            }
+            cfg["shared_surf_encoder"] = True
+            cfg["w_hinge_fe"] = 12.0  # Relaxed from 16 -> 12 to recover multi-basin spread while keeping sharp fe!
             cfg["w_hinge_cc"] = 10.0
             cfg["w_hinge_cp"] = 10.0
             cfg["w_hinge_cv"] = 8.0
             cfg["margin_fe"] = 0.80
             cfg["mu_prox"] = float(args.mu_prox)
-        print(f"  Warm-started AGLA from {args.init_agla_ckpt} (w_fe={cfg['w_hinge_fe']}, m_fe={cfg['margin_fe']}, mu_prox={args.mu_prox})", flush=True)
+        else:
+            p_train = {
+                "late": p_late_full,
+                "fb": jax.tree_util.tree_map(lambda x: jnp.asarray(x, jnp.float32), prev["params_fb"]),
+            }
+            if is_hardtail:
+                # Professor + Postdoc Round 2 surgical fe-wall weights (preserving cc/cp/cv & multi-basin diversity!)
+                cfg["w_hinge_fe"] = 16.0
+                cfg["w_hinge_cc"] = 10.0
+                cfg["w_hinge_cp"] = 10.0
+                cfg["w_hinge_cv"] = 8.0
+                cfg["margin_fe"] = 0.80
+                cfg["mu_prox"] = float(args.mu_prox)
+        mode_mean = jnp.asarray(prev["mode_mean"], jnp.float32)
+        mode_std = jnp.asarray(prev["mode_std"], jnp.float32)
+        print(f"  Warm-started AGLA from {args.init_agla_ckpt} (v25_shared={is_v25}, w_fe={cfg['w_hinge_fe']}, m_fe={cfg['margin_fe']}, mu_prox={args.mu_prox})", flush=True)
     else:
         with Path(args.gen2_ckpt).open("rb") as f:
             g2 = pickle.load(f)
@@ -491,13 +551,17 @@ def train_agla(args) -> int:
     data = _load_agla_data(args.joint_dataset, args.sidecar, args.ood_gen2_npz)
     idx_nc_j = jnp.arange(scfm.NC_MAX, dtype=jnp.int32)[None, :]
 
-    # ---- Optional Iter 2 Stage A: Early-Flow 1-Pass Distillation (z0 -> x_{0.60} in 1 NFE!) ----
+    # ---- Optional Iter 2 / v2.5 Stage A: Early-Flow 1-Pass Distillation (z0 -> x_{0.60} in 1 NFE!) ----
     p_early_1p_ema = None
     if is_hardtail and int(args.distill_steps) > 0:
         d_steps = int(args.distill_steps)
-        print(f"  [Iter 2A] Distilling 4-step frozen early ODE (t=0->{t_cut}) into 1 PASS ({d_steps} steps, batch=256)...", flush=True)
-        p_e1 = jax.tree_util.tree_map(lambda x: x.copy(), p_early)
-        p_e1_ema = jax.tree_util.tree_map(lambda x: x.copy(), p_early)
+        print(f"  [Stage A] Distilling 4-step frozen early ODE (t=0->{t_cut}) into 1 PASS ({d_steps} steps, batch=256, shared_enc={is_v25})...", flush=True)
+        if is_v25:
+            p_e1 = jax.tree_util.tree_map(lambda x: x.copy(), {k: p_early[k] for k in COIL_DEC_KEYS})
+            p_e1_ema = jax.tree_util.tree_map(lambda x: x.copy(), {k: p_early[k] for k in COIL_DEC_KEYS})
+        else:
+            p_e1 = jax.tree_util.tree_map(lambda x: x.copy(), p_early)
+            p_e1_ema = jax.tree_util.tree_map(lambda x: x.copy(), p_early)
         sc_d = optax.warmup_cosine_decay_schedule(4e-5, 2.5e-4, min(300, d_steps // 10), d_steps, 2e-5)
         opt_d = optax.chain(optax.clip_by_global_norm(1.0), optax.adamw(sc_d, weight_decay=1e-4))
         st_d = opt_d.init(p_e1)
@@ -530,9 +594,16 @@ def train_agla(args) -> int:
                 z0, jnp.arange(n_early),
             )
             x_mid_t = jax.lax.stop_gradient(x_mid_t)
+            if is_v25:
+                sh_shared, cd_shared = scfm.encode_surface(p_late_surf_frozen, sf, glob_b, cfg)
+                sh_shared = jax.lax.stop_gradient(sh_shared)
+                cd_shared = jax.lax.stop_gradient(cd_shared)
 
             def _ld(p1):
-                sh1, cd1 = scfm.encode_surface(p1, sf, glob_b, cfg)
+                if is_v25:
+                    sh1, cd1 = sh_shared, cd_shared
+                else:
+                    sh1, cd1 = scfm.encode_surface(p1, sf, glob_b, cfg)
                 v0 = scfm.predict_velocity(p1, sh1, sze, cd1, z0, jnp.zeros((B,), jnp.float32), ctx_c, phi, msk, nfp, cfg)
                 x_hat = (z0 + jnp.float32(t_cut) * v0) * msk[:, :, None]
                 den = jnp.maximum(jnp.sum(msk.astype(jnp.float32)) * float(scfm.LATENT_DIM), 1.0)
@@ -621,37 +692,51 @@ def train_agla(args) -> int:
         base_b = jax.vmap(scfm.make_base_local_from_ctx_jax)(ctx_c)
         z0 = jnp.where(msk[:, :, None], jax.random.normal(k_z, (B, scfm.NC_MAX, scfm.LATENT_DIM)), 0.0)
 
-        # Frozen early trajectory (either 1-pass distilled in Iter 2 OR 4 frozen Euler steps in Iter 1)
+        # Frozen early trajectory (either 1-pass distilled in Iter 2 / v2.5 OR 4 frozen Euler steps in Iter 1)
         dt_l = jnp.float32((1.0 - t_cut) / float(n_late))
-        if p_early_1p_ema is not None:
-            sh_e, cd_e = scfm.encode_surface(p_early_1p_ema, sf, glob_b, cfg)
-            x_mid = (z0 + jnp.float32(t_cut) * scfm.predict_velocity(p_early_1p_ema, sh_e, sze, cd_e, z0, jnp.zeros((B,), jnp.float32), ctx_c, phi, msk, nfp, cfg)) * msk[:, :, None]
-            # Frozen reference endpoint x_ref for multi-basin proximal tether!
+        if is_v25:
+            sh_l, cd_l = scfm.encode_surface(p_late_surf_frozen, sf, glob_b, cfg)
+            sh_l = jax.lax.stop_gradient(sh_l)
+            cd_l = jax.lax.stop_gradient(cd_l)
+            x_mid = (z0 + jnp.float32(t_cut) * scfm.predict_velocity(p_early_1p_ema, sh_l, sze, cd_l, z0, jnp.zeros((B,), jnp.float32), ctx_c, phi, msk, nfp, cfg)) * msk[:, :, None]
             sh_r, cd_r = scfm.encode_surface(p_early, sf, glob_b, cfg)
             kv_r = scfm.precompute_ca_kv(p_early, sh_r, cfg)
             x_ref, _ = jax.lax.scan(
                 lambda x, i: ((x + dt_l * scfm.predict_velocity(p_early, sh_r, sze, cd_r, x, jnp.full((B,), t_cut + i * dt_l), ctx_c, phi, msk, nfp, cfg, ca_kv_cache=kv_r)) * msk[:, :, None], None),
                 x_mid, jnp.arange(n_late),
             )
+            x_mid = jax.lax.stop_gradient(x_mid)
+            x_ref = jax.lax.stop_gradient(x_ref)
+            kv_l = scfm.precompute_ca_kv(pt["late"], sh_l, cfg)
         else:
-            sh_e, cd_e = scfm.encode_surface(p_early, sf, glob_b, cfg)
-            kv_e = scfm.precompute_ca_kv(p_early, sh_e, cfg)
-            dt_e = jnp.float32(t_cut / float(n_early))
-            x_mid, _ = jax.lax.scan(
-                lambda x, i: ((x + dt_e * scfm.predict_velocity(p_early, sh_e, sze, cd_e, x, jnp.full((B,), i * dt_e), ctx_c, phi, msk, nfp, cfg, ca_kv_cache=kv_e)) * msk[:, :, None], None),
-                z0, jnp.arange(n_early),
-            )
-            # Reuse sh_e, cd_e, kv_e directly for x_ref (saves an entire 13M surface encode pass per microbatch!)
-            x_ref, _ = jax.lax.scan(
-                lambda x, i: ((x + dt_l * scfm.predict_velocity(p_early, sh_e, sze, cd_e, x, jnp.full((B,), t_cut + i * dt_l), ctx_c, phi, msk, nfp, cfg, ca_kv_cache=kv_e)) * msk[:, :, None], None),
-                x_mid, jnp.arange(n_late),
-            )
-        x_mid = jax.lax.stop_gradient(x_mid)
-        x_ref = jax.lax.stop_gradient(x_ref)
-
-        # Trainable late ODE (t_cut -> 1.0, 2 Euler steps)
-        sh_l, cd_l = scfm.encode_surface(pt["late"], sf, glob_b, cfg)
-        kv_l = scfm.precompute_ca_kv(pt["late"], sh_l, cfg)
+            if p_early_1p_ema is not None:
+                sh_e, cd_e = scfm.encode_surface(p_early_1p_ema, sf, glob_b, cfg)
+                x_mid = (z0 + jnp.float32(t_cut) * scfm.predict_velocity(p_early_1p_ema, sh_e, sze, cd_e, z0, jnp.zeros((B,), jnp.float32), ctx_c, phi, msk, nfp, cfg)) * msk[:, :, None]
+                # Frozen reference endpoint x_ref for multi-basin proximal tether!
+                sh_r, cd_r = scfm.encode_surface(p_early, sf, glob_b, cfg)
+                kv_r = scfm.precompute_ca_kv(p_early, sh_r, cfg)
+                x_ref, _ = jax.lax.scan(
+                    lambda x, i: ((x + dt_l * scfm.predict_velocity(p_early, sh_r, sze, cd_r, x, jnp.full((B,), t_cut + i * dt_l), ctx_c, phi, msk, nfp, cfg, ca_kv_cache=kv_r)) * msk[:, :, None], None),
+                    x_mid, jnp.arange(n_late),
+                )
+            else:
+                sh_e, cd_e = scfm.encode_surface(p_early, sf, glob_b, cfg)
+                kv_e = scfm.precompute_ca_kv(p_early, sh_e, cfg)
+                dt_e = jnp.float32(t_cut / float(n_early))
+                x_mid, _ = jax.lax.scan(
+                    lambda x, i: ((x + dt_e * scfm.predict_velocity(p_early, sh_e, sze, cd_e, x, jnp.full((B,), i * dt_e), ctx_c, phi, msk, nfp, cfg, ca_kv_cache=kv_e)) * msk[:, :, None], None),
+                    z0, jnp.arange(n_early),
+                )
+                # Reuse sh_e, cd_e, kv_e directly for x_ref (saves an entire 13M surface encode pass per microbatch!)
+                x_ref, _ = jax.lax.scan(
+                    lambda x, i: ((x + dt_l * scfm.predict_velocity(p_early, sh_e, sze, cd_e, x, jnp.full((B,), t_cut + i * dt_l), ctx_c, phi, msk, nfp, cfg, ca_kv_cache=kv_e)) * msk[:, :, None], None),
+                    x_mid, jnp.arange(n_late),
+                )
+            x_mid = jax.lax.stop_gradient(x_mid)
+            x_ref = jax.lax.stop_gradient(x_ref)
+            # Trainable late ODE (t_cut -> 1.0, 2 Euler steps)
+            sh_l, cd_l = scfm.encode_surface(pt["late"], sf, glob_b, cfg)
+            kv_l = scfm.precompute_ca_kv(pt["late"], sh_l, cfg)
         x_late, _ = jax.lax.scan(
             lambda x, i: ((x + dt_l * scfm.predict_velocity(pt["late"], sh_l, sze, cd_l, x, jnp.full((B,), t_cut + i * dt_l), ctx_c, phi, msk, nfp, cfg, ca_kv_cache=kv_l)) * msk[:, :, None], None),
             x_mid, jnp.arange(n_late),
@@ -764,12 +849,13 @@ def train_agla(args) -> int:
 
     out_p = Path(args.out_ckpt)
     out_p.parent.mkdir(parents=True, exist_ok=True)
+    p_late_save = {**p_late_surf_frozen, **p_ema["late"]} if is_v25 else p_ema["late"]
     payload = {
         "stage": args.mode,
         "cfg": cfg,
-        "params_early": jax.tree_util.tree_map(lambda x: np.asarray(x, dtype=np.float32), p_early),
+        "params_early": None if is_v25 else jax.tree_util.tree_map(lambda x: np.asarray(x, dtype=np.float32), p_early),
         "params_early_1pass": jax.tree_util.tree_map(lambda x: np.asarray(x, dtype=np.float32), p_early_1p_ema) if p_early_1p_ema is not None else None,
-        "params_late": jax.tree_util.tree_map(lambda x: np.asarray(x, dtype=np.float32), p_ema["late"]),
+        "params_late": jax.tree_util.tree_map(lambda x: np.asarray(x, dtype=np.float32), p_late_save),
         "params_fb": jax.tree_util.tree_map(lambda x: np.asarray(x, dtype=np.float32), p_ema["fb"]),
         "mode_mean": np.asarray(mode_mean, dtype=np.float32),
         "mode_std": np.asarray(mode_std, dtype=np.float32),
@@ -792,7 +878,8 @@ def _eval_agla_suite_proc(args) -> int:
 
     use_1p = True if args.use_early_1pass else (False if args.no_early_1pass else None)
     pred_fn, samp_fn, _ = make_agla_predictor(
-        Path(args.ckpt), fb_steps=args.fb_steps, use_early_1pass=use_1p, k_select=args.k_select
+        Path(args.ckpt), fb_steps=args.fb_steps, use_early_1pass=use_1p, k_select=args.k_select,
+        temp_z0=float(args.temp_z0), fp32_exact=True,
     )
     sk = args.single_suite
     if sk == "id_60":
@@ -852,8 +939,16 @@ def _eval_agla_suite_proc(args) -> int:
         qi = int(sk[-1])
         ood_insts, _ = rb.load_suite_npz(paths.DATA_CACHE_DIR / "ood_eval_suite.npz")
         ood_ord = sorted(range(len(ood_insts)), key=lambda idx: (ood_insts[idx].r_cos.shape, int(ood_insts[idx].nfp), int(ood_insts[idx].ncoils)))
-        sub = [ood_insts[k] for k in ood_ord[qi * 16 : (qi + 1) * 16]]
-        res, _ = eval_suite_tier_a(sub, f"OOD-TierA-q{qi}", pred_fn, rb.make_frozen_jax_lm_optimizer())
+        sub_orig = ood_ord[qi * 16 : (qi + 1) * 16]
+        sub = [ood_insts[k] for k in sub_orig]
+
+        # Exact orig_i seed mapping (eliminates chunk-local seed=1000..1015 reuse!)
+        def _pred_with_orig_seed(rc_, zs_, rq_, nf_, nc_, seed: int = 0, minor_radius: float | None = None):
+            loc_i = int(seed) - 1000
+            true_seed = (1000 + int(sub_orig[loc_i])) if (0 <= loc_i < len(sub_orig)) else int(seed)
+            return pred_fn(rc_, zs_, rq_, nf_, nc_, seed=true_seed, minor_radius=minor_radius)
+
+        res, _ = eval_suite_tier_a(sub, f"OOD-TierA-q{qi}", _pred_with_orig_seed, rb.make_frozen_jax_lm_optimizer())
     elif sk == "tier_b":
         from scripts.eval_learned_regcoil_v11 import eval_tier_b_single_method
         id_instances = load_id_eval_instances(n_per_stratum=20, unique_boundaries=True)
@@ -1030,6 +1125,7 @@ def eval_agla_orchestrator(args) -> int:
             sys.executable, "-u", str(Path(__file__).resolve()),
             "--mode", args.mode, "--ckpt", str(args.ckpt), "--tag", str(args.tag),
             "--fb-steps", str(args.fb_steps), "--k-select", str(args.k_select),
+            "--temp-z0", str(args.temp_z0),
             "--single-suite", sk, "--out", str(sp), "--desc-maxiter", str(args.desc_maxiter),
         ]
         if args.use_early_1pass:
@@ -1152,7 +1248,7 @@ def main() -> int:
     except Exception:
         pass
     parser = argparse.ArgumentParser(description="AGLA-Flow (Adjoint-Guided Late-Activation Flow) Phase 2 & 3 Pipeline")
-    parser.add_argument("--mode", choices=("build_ood_gen2", "bench_cpu", "train_iter1", "train_iter2_fast", "eval_screen", "eval_full_v11"), required=True)
+    parser.add_argument("--mode", choices=("build_ood_gen2", "bench_cpu", "train_iter1", "train_iter2_fast", "train_v25_cleanup", "eval_screen", "eval_full_v11"), required=True)
     parser.add_argument("--joint-dataset", type=str, default=str(paths.DATA_CACHE_DIR / "joint_cs_quasr_train.npz"))
     parser.add_argument("--sidecar", type=str, default=str(paths.DATA_CACHE_DIR / "amp_flow_v3_sidecar.npz"))
     parser.add_argument("--ood-cert-npz", type=str, default=str(paths.DATA_CACHE_DIR / "amp_flow_ood_cert.npz"))
@@ -1171,6 +1267,7 @@ def main() -> int:
     parser.add_argument("--mu-prox", type=float, default=0.015)
     parser.add_argument("--fb-steps", type=int, default=1)
     parser.add_argument("--k-select", type=int, default=1)
+    parser.add_argument("--temp-z0", type=float, default=1.0)
     parser.add_argument("--use-bf16", action="store_true")
     parser.add_argument("--use-early-1pass", action="store_true")
     parser.add_argument("--no-early-1pass", action="store_true")
@@ -1188,7 +1285,7 @@ def main() -> int:
         return build_ood_gen2_frame(args)
     if args.mode == "bench_cpu":
         return bench_cpu(args)
-    if args.mode in ("train_iter1", "train_iter2_fast"):
+    if args.mode in ("train_iter1", "train_iter2_fast", "train_v25_cleanup"):
         return train_agla(args)
     return eval_agla_orchestrator(args)
 

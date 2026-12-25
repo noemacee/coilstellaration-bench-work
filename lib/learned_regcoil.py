@@ -38,6 +38,8 @@ def validate_inputs(
     nfp: int,
     ncoils: int,
     sym: bool = True,
+    max_nfp: int = 8,
+    max_ncoils: int = scfm.NC_MAX,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Validate geometry & requirement contracts with clear errors for engineers."""
     if not bool(sym):
@@ -45,10 +47,10 @@ def validate_inputs(
             "LearnedRegcoil currently requires stellarator symmetry (`sym=True`). "
             "Non-stellarator-symmetric (`sym=False`) full-period clouds are not yet supported."
         )
-    if not (1 <= int(nfp) <= 8):
-        raise ValueError(f"Unsupported nfp={nfp}. Supported range is 1 <= nfp <= 8.")
-    if not (2 <= int(ncoils) <= scfm.NC_MAX):
-        raise ValueError(f"Unsupported ncoils={ncoils}. Supported range is 2 <= ncoils <= {scfm.NC_MAX}.")
+    if not (1 <= int(nfp) <= int(max_nfp)):
+        raise ValueError(f"Unsupported nfp={nfp}. Supported range is 1 <= nfp <= {max_nfp}.")
+    if not (2 <= int(ncoils) <= int(max_ncoils)):
+        raise ValueError(f"Unsupported ncoils={ncoils}. Supported range is 2 <= ncoils <= {max_ncoils}.")
 
     rc = np.asarray(r_cos, dtype=np.float64)
     zs = np.asarray(z_sin, dtype=np.float64)
@@ -155,11 +157,15 @@ def select_best_topologically_valid(
 class LearnedRegcoil:
     """Hardened 3D Surface-Cloud Conditional Flow-Matching "Learned REGCOIL" Initializer.
 
-    Two recommended operating modes:
+    Three recommended operating modes:
       - `mode="fast"` (Pure Unsteered Flow, e.g. `fm_gen3_maxmargin_hit.pkl`):
           Single-shot `K=1` 12-step Heun ODE (`~13 ms` GPU / `~116 ms` 1-core CPU) with
           automatic `K=4` unsteered retry ONLY if draw 0 fails topological gates. Zero
           test-time optimization inside.
+      - `mode="agla"` (Adjoint-Guided Late-Activation Flow, e.g. `agla_flow_v25.pkl`):
+          Zero-search `K=1` 1-pass early flow + late ODE + `M=1..2` Dual-Adjoint VJP
+          (`~12–20 ms` GPU / `~65–140 ms` 1-core CPU, supports `nfp <= 12`, `nc <= 16`)
+          with automatic `K=4` retry on rare topology fails.
       - `mode="steered"` (M3 Physics-Steered Flow, e.g. `fm_gen2_phys_align.pkl`):
           `K=8` parallel ODE draws + 28 preconditioned latent-space Biot-Savart/clearance
           Adam steps (`~110 ms` GPU), strictly filtered by exact 6-gate topology before
@@ -180,24 +186,51 @@ class LearnedRegcoil:
         use_final_ema: bool = True,
         tighten_loose_reqs: bool = True,
         retry_k_on_topo_fail: int = 4,
+        fb_steps: int = 2,
+        temp_z0: float = 1.0,
+        skip_if_feasible: bool = True,
     ) -> None:
-        if mode not in ("fast", "steered"):
-            raise ValueError(f"mode must be 'fast' or 'steered'; got {mode!r}")
+        if mode not in ("fast", "steered", "agla"):
+            raise ValueError(f"mode must be 'fast', 'steered', or 'agla'; got {mode!r}")
 
         import jax
         import jax.numpy as jnp
+
+        if fp32:
+            jax.config.update("jax_default_matmul_precision", "highest")
 
         self.ckpt_path = Path(ckpt_path)
         self.mode = mode
         self.fp32 = bool(fp32)
         self.n_steps = int(n_steps)
         self.method = str(method)
-        self.k_select = int(k_select if k_select is not None else (1 if mode == "fast" else 8))
-        self.steer_steps = int(steer_steps if steer_steps is not None else (0 if mode == "fast" else 28))
+        self.k_select = int(k_select if k_select is not None else (1 if mode in ("fast", "agla") else 8))
+        self.steer_steps = int(steer_steps if steer_steps is not None else (0 if mode in ("fast", "agla") else 28))
         self.steer_lr = float(steer_lr)
         self.w_planar = float(w_planar)
         self.tighten_loose_reqs = bool(tighten_loose_reqs)
         self.retry_k_on_topo_fail = int(retry_k_on_topo_fail)
+        self.fb_steps = int(fb_steps)
+        self.temp_z0 = float(temp_z0)
+        self.skip_if_feasible = bool(skip_if_feasible)
+        self.max_nfp = 12 if mode == "agla" else 8
+        self.max_ncoils = 16 if mode == "agla" else scfm.NC_MAX
+
+        if mode == "agla":
+            from scripts.train_agla_flow import make_agla_predictor
+
+            self._agla_pred, self._agla_sample, self.cfg = make_agla_predictor(
+                self.ckpt_path,
+                fb_steps=self.fb_steps,
+                skip_if_feasible=self.skip_if_feasible,
+                tighten_loose_reqs=self.tighten_loose_reqs,
+                k_select=self.k_select,
+                temp_z0=self.temp_z0,
+                fp32_exact=self.fp32,
+            )
+            self._params = None
+            self._sampler_cache = {}
+            return
 
         with self.ckpt_path.open("rb") as f:
             ckpt = pickle.load(f)
@@ -339,6 +372,12 @@ class LearnedRegcoil:
         steer_steps: int | None = None,
         w_planar: float | None = None,
     ) -> tuple[list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]], np.ndarray, dict[str, Any]]:
+        if self.mode == "agla":
+            coils_list, sc_np, _ = self._agla_sample(
+                r_cos, z_sin, reqs, nfp=int(nfp), ncoils=int(ncoils), K=int(K), seed=int(seed), minor_radius=minor_radius
+            )
+            cl = scfm.extract_surface_cloud(r_cos, z_sin, nfp=int(nfp), sym=True, n_th=16, n_ze=16, minor_radius=minor_radius, canonical_arclength=False)
+            return coils_list, sc_np, cl
         import jax
         import jax.numpy as jnp
 
@@ -406,7 +445,9 @@ class LearnedRegcoil:
         enforce_topology_guard: bool = True,
     ) -> tuple[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray], dict[str, Any]]:
         """Generate a single topologically verified coilset `(cx, cy, cz, currents)` + diagnostics."""
-        rc, zs, rq = validate_inputs(r_cos, z_sin, reqs, nfp=nfp, ncoils=ncoils, sym=sym)
+        rc, zs, rq = validate_inputs(
+            r_cos, z_sin, reqs, nfp=nfp, ncoils=ncoils, sym=sym, max_nfp=self.max_nfp, max_ncoils=self.max_ncoils
+        )
         K = self.k_select if k_samples is None else int(k_samples)
         t0 = time.perf_counter()
 
@@ -539,7 +580,10 @@ class LearnedRegcoil:
         z_sin = np.asarray(sm.z_sin, dtype=np.float64)
         a_val = abs(float(np.asarray(eq.compute("a")["a"])))
         nfp = int(eq.NFP)
-        rc, zs, rq = validate_inputs(r_cos, z_sin, np.asarray(reqs, dtype=np.float64), nfp=nfp, ncoils=ncoils, sym=bool(eq.sym))
+        rc, zs, rq = validate_inputs(
+            r_cos, z_sin, np.asarray(reqs, dtype=np.float64), nfp=nfp, ncoils=ncoils, sym=bool(eq.sym),
+            max_nfp=self.max_nfp, max_ncoils=self.max_ncoils,
+        )
 
         coils_k, sc_k, _ = self._raw_sample_k(
             rc, zs, rq, nfp=nfp, ncoils=int(ncoils), K=int(k_samples), seed=int(seed),

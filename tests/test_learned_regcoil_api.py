@@ -51,6 +51,12 @@ class TestLearnedRegcoilAPI(unittest.TestCase):
         with self.assertRaises(ValueError):
             lrc.validate_inputs(rc, zs, bad_reqs, nfp=3, ncoils=5, sym=True)
 
+        # Extended AGLA contract accepts up to nfp=12, nc=16
+        rc_a, _, _ = lrc.validate_inputs(rc, zs, reqs, nfp=10, ncoils=16, sym=True, max_nfp=12, max_ncoils=16)
+        self.assertEqual(rc_a.shape, (5, 9))
+        with self.assertRaises(ValueError):
+            lrc.validate_inputs(rc, zs, reqs, nfp=13, ncoils=5, sym=True, max_nfp=12, max_ncoils=16)
+
     def test_topological_guard_never_picks_unlinked_over_linked(self):
         from lib import learned_regcoil as lrc
 
