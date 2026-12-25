@@ -291,8 +291,8 @@ def _stage_desc_1000_worker(args, out_p: Path) -> int:
     summary = {st: _summarize_eval_records(rs) for st, rs in recs.items()}
     # Merge cached baseline truth-serum from fm_proxima_robustness_audit.json (or stage_2 cache)
     baselines = {}
-    audit_p = paths.EVAL_RUNS_DIR / "fm_proxima_robustness_audit.json"
-    cached_p = paths.EVAL_RUNS_DIR / "proxima_robustness_stages" / "stage_2_desc_truth_serum.json"
+    audit_p = (paths.ARTIFACTS_DIR / "eval_runs") / "fm_proxima_robustness_audit.json"
+    cached_p = (paths.ARTIFACTS_DIR / "eval_runs") / "proxima_robustness_stages" / "stage_2_desc_truth_serum.json"
     if audit_p.exists():
         cd = json.loads(audit_p.read_text(encoding="utf-8"))
         baselines = cd.get("audit_2_desc_native_regcoil_and_desc1000", {}).get("desc_convergence_6shapes", {}).get("summary", {})
@@ -548,7 +548,7 @@ def main() -> int:
         pass
     parser = argparse.ArgumentParser(description="AGLA-Flow v2.5 Cleanup & Skeptic-Killer Validation Suite")
     parser.add_argument("--ckpt", type=str, required=True)
-    parser.add_argument("--out", type=str, default=str(paths.EVAL_RUNS_DIR / "agla_v25_cleanup_validation.json"))
+    parser.add_argument("--out", type=str, default=str((paths.ARTIFACTS_DIR / "eval_runs") / "agla_v25_cleanup_validation.json"))
     parser.add_argument("--fig-out", type=str, default=str(paths.ARTIFACTS_DIR / "figures" / "fig7_agla_v25_vs_regcoil.png"))
     parser.add_argument("--temp-z0", type=float, default=1.0)
     parser.add_argument("--worker", choices=("", "desc_1000", "vmec_poincare", "ood_complexity"), default="")
