@@ -473,7 +473,14 @@ def stage_render_fig7(report: dict[str, Any], stage_dir: Path, fig_path: Path) -
 
     axB = fig.add_subplot(2, 3, 2)
     v11 = report["stage5_v11_clean"]
-    id_s = [float(v11["id_tier_a"]["by_step"][f"step_{s}"]["overall"].get("physically_valid_strict", v11["id_tier_a"]["by_step"][f"step_{s}"]["overall"]["strict"])) for s in (0, 5, 15, 40)]
+    id_s = [
+        float(
+            v11["id_tier_a"]["by_step"][f"step_{s}"]["overall"]["physically_valid_strict"]
+            if v11["id_tier_a"]["by_step"][f"step_{s}"]["overall"].get("physically_valid_strict") is not None
+            else v11["id_tier_a"]["by_step"][f"step_{s}"]["overall"]["strict"]
+        )
+        for s in (0, 5, 15, 40)
+    ]
     ood_s = [float(v11["ood_tier_a_overall"][f"step_{s}"].get("physically_valid_strict") if v11["ood_tier_a_overall"][f"step_{s}"].get("physically_valid_strict") is not None else v11["ood_tier_a_overall"][f"step_{s}"]["strict"]) for s in (0, 5, 15, 40)]
     rc_id = [0.050, 0.083, 0.167, 0.317]
     rc_ood = [0.000, 0.000, 0.109, 0.359]
@@ -482,10 +489,10 @@ def stage_render_fig7(report: dict[str, Any], stage_dir: Path, fig_path: Path) -
     axB.plot(xs, ood_s, "-s", color="#ea580c", lw=2.3, label=f"AGLA-v2.5 OOD-64 (s40={ood_s[-1]:.3f})")
     axB.plot(xs, rc_id, "--o", color="#64748b", lw=1.8, label="REGCOIL ID-60 (s40=0.317)")
     axB.plot(xs, rc_ood, "--s", color="#94a3b8", lw=1.8, label="REGCOIL OOD-64 (s40=0.359)")
-    axB.set_title("B. Frozen LM Trajectory (s0 -> s5 -> s40 Phys-Strict)", fontsize=11, fontweight="bold")
+    axB.set_title("B. Frozen LM Trajectory (s0 -> s5 -> s40 Feasibility)", fontsize=11, fontweight="bold")
     axB.set_xlabel("Downstream Float64 JAX LM Steps")
-    axB.set_ylabel("Physically Valid Strict Feasibility")
-    axB.set_ylim(-0.02, 0.78)
+    axB.set_ylabel("Feasibility Rate (s0/s40 Phys-Gated)")
+    axB.set_ylim(-0.02, 0.80)
     axB.grid(True, alpha=0.3)
     axB.legend(fontsize=8.2, loc="lower right")
 
@@ -501,7 +508,7 @@ def stage_render_fig7(report: dict[str, Any], stage_dir: Path, fig_path: Path) -
     axC.grid(True, axis="y", alpha=0.3)
     for b, v in zip(bars, vals_c):
         axC.text(b.get_x() + b.get_width() / 2.0, v * 1.15, f"{v:.1f} ms\n({1391.0/max(v,1e-3):.1f}x)", ha="center", va="bottom", fontsize=8.0, fontweight="bold")
-    axC.set_ylim(10.0, 4000.0)
+    axC.set_ylim(10.0, 5500.0)
 
     # Row 2: 3D Coils + 150-fp Poincare for W7-X, NCSX, HSX from Stage 4 cache!
     pc_path = stage_dir / "stage4_vmec_plot_cache.pkl"
