@@ -23,7 +23,7 @@ import math
 import pickle
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 
@@ -157,15 +157,22 @@ def select_best_topologically_valid(
 class LearnedRegcoil:
     """Hardened 3D Surface-Cloud Conditional Flow-Matching "Learned REGCOIL" Initializer.
 
-    Three recommended operating modes:
+    Four recommended operating modes:
       - `mode="fast"` (Pure Unsteered Flow, e.g. `fm_gen3_maxmargin_hit.pkl`):
           Single-shot `K=1` 12-step Heun ODE (`~13 ms` GPU / `~116 ms` 1-core CPU) with
           automatic `K=4` unsteered retry ONLY if draw 0 fails topological gates. Zero
           test-time optimization inside.
       - `mode="agla"` (Adjoint-Guided Late-Activation Flow, e.g. `agla_flow_v25.pkl`):
           Zero-search `K=1` 1-pass early flow + late ODE + `M=1..2` Dual-Adjoint VJP
-          (`~12–20 ms` GPU / `~65–140 ms` 1-core CPU, supports `nfp <= 12`, `nc <= 16`)
-          with automatic `K=4` retry on rare topology fails.
+          (`~12–20 ms` GPU / `~44–90 ms` 1-core CPU, supports `nfp <= 12`, `nc <= 16`)
+          with automatic `K=4` retry on rare topology fails. Best default for fast
+          vacuum stellarator initialization (`DESC-1000`, `OOD-64 s40`).
+      - `mode="constraint"` (Constraint-Agnostic AGLA v3.3, e.g. `ca_agla_v33.pkl`):
+          Unblurred 6-Heun Stage-1 + `M=24` recurrent neural-secant operator supporting
+          arbitrary zero-shot test-time constraints (`extra_con_fn`) and finite-beta
+          plasma normal fields (`bn_target_fn`) with geometry-margin-first selection
+          (`con_rank_weight=10.0`) and strict 6-gate topology filtering (`~0.4–0.9 s`
+          warm GPU at `K=16`; cold XLA compile disclosed separately).
       - `mode="steered"` (M3 Physics-Steered Flow, e.g. `fm_gen2_phys_align.pkl`):
           `K=8` parallel ODE draws + 28 preconditioned latent-space Biot-Savart/clearance
           Adam steps (`~110 ms` GPU), strictly filtered by exact 6-gate topology before
@@ -189,9 +196,14 @@ class LearnedRegcoil:
         fb_steps: int = 2,
         temp_z0: float = 1.0,
         skip_if_feasible: bool = True,
+        gen2_ckpt_path: str | Path | None = None,
+        m_steps: int = 24,
+        k_draw: int | None = None,
+        con_rank_weight: float = 10.0,
+        extra_con_fn: Callable | None = None,
     ) -> None:
-        if mode not in ("fast", "steered", "agla"):
-            raise ValueError(f"mode must be 'fast', 'steered', or 'agla'; got {mode!r}")
+        if mode not in ("fast", "steered", "agla", "constraint"):
+            raise ValueError(f"mode must be 'fast', 'steered', 'agla', or 'constraint'; got {mode!r}")
 
         import jax
         import jax.numpy as jnp
@@ -204,17 +216,28 @@ class LearnedRegcoil:
         self.fp32 = bool(fp32)
         self.n_steps = int(n_steps)
         self.method = str(method)
-        self.k_select = int(k_select if k_select is not None else (1 if mode in ("fast", "agla") else 8))
-        self.steer_steps = int(steer_steps if steer_steps is not None else (0 if mode in ("fast", "agla") else 28))
+        default_k = 1 if mode in ("fast", "agla") else (16 if mode == "constraint" else 8)
+        self.k_select = int(k_select if k_select is not None else default_k)
+        self.k_draw = int(k_draw if k_draw is not None else max(self.k_select, 16 if mode == "constraint" else self.k_select))
+        self.steer_steps = int(steer_steps if steer_steps is not None else (0 if mode in ("fast", "agla", "constraint") else 28))
         self.steer_lr = float(steer_lr)
         self.w_planar = float(w_planar)
         self.tighten_loose_reqs = bool(tighten_loose_reqs)
         self.retry_k_on_topo_fail = int(retry_k_on_topo_fail)
         self.fb_steps = int(fb_steps)
+        self.m_steps = int(m_steps)
         self.temp_z0 = float(temp_z0)
         self.skip_if_feasible = bool(skip_if_feasible)
-        self.max_nfp = 12 if mode == "agla" else 8
-        self.max_ncoils = 16 if mode == "agla" else scfm.NC_MAX
+        self.con_rank_weight = float(con_rank_weight)
+        self.default_extra_con_fn = extra_con_fn
+        self.gen2_ckpt_path = (
+            Path(gen2_ckpt_path)
+            if gen2_ckpt_path is not None
+            else (self.ckpt_path.parent / "fm_gen2_phys_align.pkl")
+        )
+        self.max_nfp = 12 if mode in ("agla", "constraint") else 8
+        self.max_ncoils = 16 if mode in ("agla", "constraint") else scfm.NC_MAX
+        self._warm_keys: set[tuple[Any, ...]] = set()
 
         if mode == "agla":
             from scripts.train_agla_flow import make_agla_predictor
@@ -230,6 +253,17 @@ class LearnedRegcoil:
             )
             self._params = None
             self._sampler_cache = {}
+            self._ca_pred_cache: dict[int, tuple[Any, Any]] = {}
+            return
+
+        if mode == "constraint":
+            self._params = None
+            self._sampler_cache = {}
+            self._ca_pred_cache = {}
+            with self.ckpt_path.open("rb") as f:
+                ck_meta = pickle.load(f)
+            self.cfg = dict(ck_meta.get("cfg", {}))
+            self._get_ca_predictor(self.default_extra_con_fn)
             return
 
         with self.ckpt_path.open("rb") as f:
@@ -359,6 +393,29 @@ class LearnedRegcoil:
         )
         out_w.block_until_ready()
 
+    def _get_ca_predictor(self, extra_con_fn: Callable | None):
+        """Fetch or build a cached CA-AGLA v3.3 predictor keyed by `id(extra_con_fn)`."""
+        key = 0 if extra_con_fn is None else id(extra_con_fn)
+        if key not in self._ca_pred_cache:
+            from scripts.train_ca_agla import make_ca_agla_predictor
+
+            if len(self._ca_pred_cache) >= 8:
+                self._ca_pred_cache.clear()
+            self._ca_pred_cache[key] = make_ca_agla_predictor(
+                self.ckpt_path,
+                self.gen2_ckpt_path,
+                arm="ca_agla",
+                m_steps=self.m_steps,
+                k_draw=self.k_draw,
+                k_keep=self.k_select,
+                temp_z0=self.temp_z0,
+                tighten_loose_reqs=(self.tighten_loose_reqs and extra_con_fn is None),
+                extra_con_fn=extra_con_fn,
+                con_rank_weight=self.con_rank_weight,
+                enforce_topology_guard=False,  # LearnedRegcoil applies exact lazy 6-gate guard below
+            )
+        return self._ca_pred_cache[key]
+
     def _raw_sample_k(
         self,
         r_cos: np.ndarray,
@@ -371,13 +428,44 @@ class LearnedRegcoil:
         minor_radius: float | None = None,
         steer_steps: int | None = None,
         w_planar: float | None = None,
+        extra_con_fn: Callable | None = None,
+        bn_target_fn: Callable | None = None,
+        cood_spec: dict[str, np.ndarray] | None = None,
     ) -> tuple[list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]], np.ndarray, dict[str, Any]]:
         if self.mode == "agla":
+            if extra_con_fn is not None or bn_target_fn is not None or cood_spec is not None:
+                raise ValueError("extra_con_fn, cood_spec, and bn_target_fn require mode='constraint' (CA-AGLA v3.3).")
             coils_list, sc_np, _ = self._agla_sample(
                 r_cos, z_sin, reqs, nfp=int(nfp), ncoils=int(ncoils), K=int(K), seed=int(seed), minor_radius=minor_radius
             )
             cl = scfm.extract_surface_cloud(r_cos, z_sin, nfp=int(nfp), sym=True, n_th=16, n_ze=16, minor_radius=minor_radius, canonical_arclength=False)
             return coils_list, sc_np, cl
+        if self.mode == "constraint":
+            con_fn = self.default_extra_con_fn if extra_con_fn is None else extra_con_fn
+            _, samp_fn = self._get_ca_predictor(con_fn)
+            coils_list, info = samp_fn(
+                r_cos, z_sin, reqs, nfp=int(nfp), ncoils=int(ncoils), K=int(K), seed=int(seed),
+                minor_radius=minor_radius, bn_target_fn=bn_target_fn,
+                k_draw_override=max(int(K), self.k_draw),
+                cood_spec=cood_spec,
+            )
+            j_raw = np.asarray(info["j_raw"], dtype=np.float64)
+            raw_con = np.asarray(info["raw_con"], dtype=np.float64)
+            raw_fe = np.asarray(info["raw_fe"], dtype=np.float64)
+            j_sup = np.asarray(info["j_sup"], dtype=np.float64)
+            if self.con_rank_weight > 1.0:
+                sc_np = (
+                    j_sup
+                    + 1e3 * (j_raw > 1e-6).astype(np.float64)
+                    + 1e4 * (raw_con > 1e-6).astype(np.float64)
+                    + 1e3 * (self.con_rank_weight * raw_con + raw_fe)
+                )
+            else:
+                sc_np = j_sup + 1e3 * (j_raw > 1e-6).astype(np.float64)
+            cl = scfm.extract_surface_cloud(r_cos, z_sin, nfp=int(nfp), sym=True, n_th=16, n_ze=16, minor_radius=minor_radius, canonical_arclength=False)
+            return coils_list, sc_np, cl
+        if extra_con_fn is not None or bn_target_fn is not None:
+            raise ValueError(f"extra_con_fn and bn_target_fn require mode='constraint'; got mode={self.mode!r}.")
         import jax
         import jax.numpy as jnp
 
@@ -443,25 +531,34 @@ class LearnedRegcoil:
         steer_steps: int | None = None,
         w_planar: float | None = None,
         enforce_topology_guard: bool = True,
+        extra_con_fn: Callable | None = None,
+        bn_target_fn: Callable | None = None,
+        cood_spec: dict[str, np.ndarray] | None = None,
     ) -> tuple[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray], dict[str, Any]]:
         """Generate a single topologically verified coilset `(cx, cy, cz, currents)` + diagnostics."""
         rc, zs, rq = validate_inputs(
             r_cos, z_sin, reqs, nfp=nfp, ncoils=ncoils, sym=sym, max_nfp=self.max_nfp, max_ncoils=self.max_ncoils
         )
         K = self.k_select if k_samples is None else int(k_samples)
+        con_key = 0 if (extra_con_fn is None and self.default_extra_con_fn is None) else id(extra_con_fn or self.default_extra_con_fn)
+        warm_sig = (self.mode, int(K), int(ncoils), con_key, cood_spec is not None)
+        is_warm = (self.mode in ("fast", "steered")) or (warm_sig in self._warm_keys)
         t0 = time.perf_counter()
 
         coils_k, sc_k, cl = self._raw_sample_k(
             rc, zs, rq, nfp=int(nfp), ncoils=int(ncoils), K=K, seed=int(seed),
             minor_radius=minor_radius, steer_steps=steer_steps, w_planar=w_planar,
+            extra_con_fn=extra_con_fn, bn_target_fn=bn_target_fn, cood_spec=cood_spec,
         )
+        self._warm_keys.add(warm_sig)
         a_phys = float(minor_radius) if (minor_radius is not None and minor_radius > 1e-8) else (cl["minor_radius_n"] * cl["R0"])
 
         if not enforce_topology_guard:
             best_j = int(np.argmin(sc_k)) if len(sc_k) > 1 else 0
             dt_ms = (time.perf_counter() - t0) * 1000.0
             return coils_k[best_j], {
-                "supported": True, "init_ms": dt_ms, "topo_check_ms": 0.0,
+                "supported": True, "mode": self.mode, "warm_call": is_warm,
+                "init_ms": dt_ms, "topo_check_ms": 0.0,
                 "k_evaluated": K, "n_topo_valid": None, "fallback_used": False,
                 "fp32_deterministic": self.fp32,
             }
@@ -500,6 +597,7 @@ class LearnedRegcoil:
             coils_r, sc_r, _ = self._raw_sample_k(
                 rc, zs, rq, nfp=int(nfp), ncoils=int(ncoils), K=self.retry_k_on_topo_fail,
                 seed=int(seed) + 77777, minor_radius=minor_radius, steer_steps=steer_steps, w_planar=w_planar,
+                extra_con_fn=extra_con_fn, bn_target_fn=bn_target_fn,
             )
             best_r, rep_r, n_chk_r = _pick_first_valid(coils_r, sc_r)
             k_eval_total += self.retry_k_on_topo_fail
@@ -523,6 +621,8 @@ class LearnedRegcoil:
         t_end = time.perf_counter()
         diag = {
             "supported": True,
+            "mode": self.mode,
+            "warm_call": is_warm,
             "init_ms": (t_end - t0) * 1000.0,
             "topo_check_ms": (t_end - t_topo0) * 1000.0,
             "k_evaluated": k_eval_total,
@@ -544,6 +644,9 @@ class LearnedRegcoil:
         steer_steps: int | None = None,
         w_planar: float | None = None,
         enforce_topology_guard: bool = True,
+        extra_con_fn: Callable | None = None,
+        bn_target_fn: Callable | None = None,
+        cood_spec: dict[str, np.ndarray] | None = None,
     ):
         """Drop-in DESC initializer: `eq -> (desc.coils.CoilSet, diagnostics)`."""
         from constellaration.geometry import surface_utils_desc
@@ -558,6 +661,7 @@ class LearnedRegcoil:
             minor_radius=a_val, sym=bool(eq.sym),
             k_samples=k_samples, steer_steps=steer_steps, w_planar=w_planar,
             enforce_topology_guard=enforce_topology_guard,
+            extra_con_fn=extra_con_fn, bn_target_fn=bn_target_fn, cood_spec=cood_spec,
         )
         cs = rb.build_desc_coilset(cx, cy, cz, cur, nfp=int(eq.NFP), sym=bool(eq.sym))
         return cs, diag
@@ -571,6 +675,8 @@ class LearnedRegcoil:
         min_chamfer_over_a: float = 0.20,
         seed: int = 0,
         w_planar: float | None = None,
+        extra_con_fn: Callable | None = None,
+        bn_target_fn: Callable | None = None,
     ) -> list[tuple[Any, dict[str, Any]]]:
         """Sample deduplicated, topologically valid distinct coil basins for a DESC equilibrium."""
         from constellaration.geometry import surface_utils_desc
@@ -588,6 +694,7 @@ class LearnedRegcoil:
         coils_k, sc_k, _ = self._raw_sample_k(
             rc, zs, rq, nfp=nfp, ncoils=int(ncoils), K=int(k_samples), seed=int(seed),
             minor_radius=a_val, w_planar=w_planar,
+            extra_con_fn=extra_con_fn, bn_target_fn=bn_target_fn,
         )
         ax_xyz = rb.extract_interior_axis_xyz(rc, zs, nfp=nfp, sym=True, n_pts_per_fp=32, n_th=96)
 
