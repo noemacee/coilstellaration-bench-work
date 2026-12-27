@@ -457,6 +457,8 @@ def make_ca_agla_predictor(
     tighten_loose_reqs: bool = True,
     extra_con_fn: Callable | None = None,
     use_super_nyquist_fb: bool = True,
+    con_rank_weight: float = 1.0,
+    enforce_topology_guard: bool = False,
 ):
     """Build unified predictor for Arm N (`ca_agla`), Arm N-0 (`arm_n0`), Arm C1 (`arm_c1`), Arm C2 (`arm_c2`).
 
@@ -537,8 +539,10 @@ def make_ca_agla_predictor(
         def _ref(x_or_carry_k, base_1, sf_fb, sxyz_fb, snrm_fb, sda_fb, sze_fb, bn_fb, ctx_geom, axc, phi, msk, nfp_i, a_n, elong, reqs_j):
             cs = ca.make_default_con_spec_jax(reqs_j, n_coils_pad=nc_pad, dtype=jnp.float32)
 
-            def _iter_key(j_raw_v, fe_v):
-                return jnp.where(j_raw_v <= jnp.float32(1e-6), jnp.float32(-1e6) + fe_v, jnp.float32(1e3) * j_raw_v + fe_v)
+            def _iter_key(raw_fe_v, raw_con_v, fe_v):
+                j_all = raw_fe_v + raw_con_v
+                j_w = raw_fe_v + jnp.float32(con_rank_weight) * raw_con_v
+                return jnp.where(j_all <= jnp.float32(1e-6), jnp.float32(-1e6) + fe_v, jnp.float32(1e3) * j_w + fe_v)
 
             def _one(inp_i):
                 if arm in ("ca_agla", "arm_n0"):
@@ -551,7 +555,7 @@ def make_ca_agla_predictor(
                             p_ca, c_in, s_i, m_steps, base_1, mode_mean, mode_std,
                             sf_fb, sxyz_fb, snrm_fb, sda_fb, sze_fb, bn_fb, ctx_geom, axc, phi, msk, nfp_i, a_n, elong, reqs_j[3], cs, True
                         )
-                        k_cur = _iter_key(aux_s["j_raw_in"], aux_s["fe_in"])
+                        k_cur = _iter_key(aux_s["raw_fe_in"], aux_s["raw_con_in"], aux_s["fe_in"])
                         upd = k_cur < kb_in
                         xb_out = jnp.where(upd, c_in[0], xb_in)
                         kb_out = jnp.where(upd, k_cur, kb_in)
@@ -562,14 +566,14 @@ def make_ca_agla_predictor(
                     )
                     # Professor Nit #1: ALWAYS include final iterate x_M in best-iterate selection (inference-only)!
                     sup_m = eng32["eval_supervision"](c_fin[0], base_1, mode_mean, mode_std, axc, phi, msk, nfp_i, sxyz_fb, snrm_fb, sda_fb, bn_fb, a_n, reqs_j[3], cs, extra_con_fn=extra_con_fn)
-                    k_m = _iter_key(sup_m["j_raw"], sup_m["fe_max"])
+                    k_m = _iter_key(sup_m["raw_fe_viol"], sup_m["raw_con_viol"], sup_m["fe_max"])
                     use_m = k_m <= k_best_scan
                     x_fin = jnp.where(use_m, c_fin[0], x_best_scan)
                     carry_out = c_fin
                     if s_end == m_steps:
                         sup_b = eng32["eval_supervision"](x_fin, base_1, mode_mean, mode_std, axc, phi, msk, nfp_i, sxyz_fb, snrm_fb, sda_fb, bn_fb, a_n, reqs_j[3], cs, extra_con_fn=extra_con_fn)
-                        return carry_out, x_fin, sup_b["j_sup"], sup_b["j_raw"], sup_b["fe_max"]
-                    return carry_out, c_fin[0], sup_m["j_sup"], sup_m["j_raw"], sup_m["fe_max"]
+                        return carry_out, x_fin, sup_b["j_sup"], sup_b["j_raw"], sup_b["raw_fe_viol"], sup_b["raw_con_viol"], sup_b["fe_max"]
+                    return carry_out, c_fin[0], sup_m["j_sup"], sup_m["j_raw"], sup_m["raw_fe_viol"], sup_m["raw_con_viol"], sup_m["fe_max"]
                 elif arm == "arm_c1":
                     x_fin = c1_solver(inp_i, base_1, mode_mean, mode_std, axc, phi, msk, nfp_i, sxyz_fb, snrm_fb, sda_fb, bn_fb, a_n, reqs_j[3], cs)
                     carry_out = x_fin
@@ -581,11 +585,11 @@ def make_ca_agla_predictor(
                     carry_out = x_fin
 
                 sup = eng32["eval_supervision"](x_fin, base_1, mode_mean, mode_std, axc, phi, msk, nfp_i, sxyz_fb, snrm_fb, sda_fb, bn_fb, a_n, reqs_j[3], cs, extra_con_fn=extra_con_fn)
-                return carry_out, x_fin, sup["j_sup"], sup["j_raw"], sup["fe_max"]
+                return carry_out, x_fin, sup["j_sup"], sup["j_raw"], sup["raw_fe_viol"], sup["raw_con_viol"], sup["fe_max"]
 
-            carry_k, x_fin_k, j_sup_k, j_raw_k, fe_k = jax.vmap(_one)(x_or_carry_k)
+            carry_k, x_fin_k, j_sup_k, j_raw_k, raw_fe_k, raw_con_k, fe_k = jax.vmap(_one)(x_or_carry_k)
             loc_k = base_1[None] + x_fin_k * mode_std[None, None] + mode_mean[None, None]
-            return carry_k, loc_k, j_sup_k, j_raw_k, fe_k
+            return carry_k, loc_k, j_sup_k, j_raw_k, raw_fe_k, raw_con_k, fe_k
 
         jit_refine[kc] = _ref
         return _ref
@@ -685,7 +689,7 @@ def make_ca_agla_predictor(
         n_fb_pts = cl_fb["surf_xyz"].shape[0]
         if kd > K and arm in ("ca_agla", "arm_n0") and m_steps > 4:
             ref_coarse = _get_refine_range(kd, nc_pad, n_fb_pts, 0, 4)
-            carry_c, loc_c, j_sup_c, j_raw_c, _ = ref_coarse(
+            carry_c, loc_c, j_sup_c, j_raw_c, _, _, _ = ref_coarse(
                 x0_k, base_1_j, sf_fb_j, sxyz_fb_j, snrm_fb_j, sda_fb_j, sze_fb_j,
                 bn_fb_j, ctx_geom_j, ax_p_j, phi_p_j, msk_p_j, nfp_j, a_n_j, elong_j, rq_j,
             )
@@ -696,7 +700,7 @@ def make_ca_agla_predictor(
             sel_j = jnp.asarray(sel)
             carry_sel = jax.tree_util.tree_map(lambda arr: arr[sel_j], carry_c)
             ref_tail = _get_refine_range(int(K), nc_pad, n_fb_pts, 4, m_steps)
-            _, loc_k, j_sup_k, j_raw_k, fe_k = ref_tail(
+            _, loc_k, j_sup_k, j_raw_k, raw_fe_k, raw_con_k, fe_k = ref_tail(
                 carry_sel, base_1_j, sf_fb_j, sxyz_fb_j, snrm_fb_j, sda_fb_j, sze_fb_j,
                 bn_fb_j, ctx_geom_j, ax_p_j, phi_p_j, msk_p_j, nfp_j, a_n_j, elong_j, rq_j,
             )
@@ -712,13 +716,15 @@ def make_ca_agla_predictor(
                 )
                 x0_k = x0_k[jnp.asarray(sel)]
             ref_fn = _get_refine_range(int(K), nc_pad, n_fb_pts, 0, m_steps)
-            _, loc_k, j_sup_k, j_raw_k, fe_k = ref_fn(
+            _, loc_k, j_sup_k, j_raw_k, raw_fe_k, raw_con_k, fe_k = ref_fn(
                 x0_k, base_1_j, sf_fb_j, sxyz_fb_j, snrm_fb_j, sda_fb_j, sze_fb_j,
                 bn_fb_j, ctx_geom_j, ax_p_j, phi_p_j, msk_p_j, nfp_j, a_n_j, elong_j, rq_j,
             )
         loc_np = np.asarray(loc_k, dtype=np.float64)
         j_sup_np = np.asarray(j_sup_k, dtype=np.float64)
         j_raw_np = np.asarray(j_raw_k, dtype=np.float64)
+        raw_fe_np = np.asarray(raw_fe_k, dtype=np.float64)
+        raw_con_np = np.asarray(raw_con_k, dtype=np.float64)
         fe_np = np.asarray(fe_k, dtype=np.float64)
         ms = (time.perf_counter() - t0) * 1000.0
 
@@ -726,7 +732,14 @@ def make_ca_agla_predictor(
         for ki in range(int(K)):
             cx, cy, cz, cur = scfm.local_to_desc_coils(loc_np[ki, :ncoils], ax_c, phi_c, minor_radius_n=a_n, R0=R0, use_current_simplex=False)
             coils_list.append((cx, cy, cz, cur))
-        return coils_list, {"j_sup": j_sup_np, "j_raw": j_raw_np, "fe_fb": fe_np, "init_ms": ms}
+        return coils_list, {
+            "j_sup": j_sup_np,
+            "j_raw": j_raw_np,
+            "raw_fe": raw_fe_np,
+            "raw_con": raw_con_np,
+            "fe_fb": fe_np,
+            "init_ms": ms,
+        }
 
     def predict_best(r_cos, z_sin, reqs, nfp: int, ncoils: int, seed: int = 0, minor_radius: float | None = None, bn_target_fn: Callable | None = None):
         K_use = max(1, int(k_keep))
@@ -734,10 +747,41 @@ def make_ca_agla_predictor(
             r_cos, z_sin, reqs, nfp, ncoils, K=K_use, seed=seed, minor_radius=minor_radius,
             bn_target_fn=bn_target_fn, k_draw_override=max(K_use, int(k_draw)),
         )
-        # Prefer raw feasible (j_raw == 0), else lowest j_sup
-        rank_score = info["j_sup"] + 1e3 * (info["j_raw"] > 1e-6).astype(np.float64)
+        if float(con_rank_weight) > 1.0:
+            # Geometry-margin-first ranking: prefer fully feasible (j_raw <= 1e-6),
+            # then geometry-feasible (raw_con <= 1e-6), else geometry-weighted residual.
+            rank_score = (
+                info["j_sup"]
+                + 1e3 * (info["j_raw"] > 1e-6).astype(np.float64)
+                + 1e4 * (info["raw_con"] > 1e-6).astype(np.float64)
+                + 1e3 * (float(con_rank_weight) * info["raw_con"] + info["raw_fe"])
+            )
+        else:
+            # Original 1:1 ranking: prefer raw feasible (j_raw == 0), else lowest j_sup
+            rank_score = info["j_sup"] + 1e3 * (info["j_raw"] > 1e-6).astype(np.float64)
+
         bi = int(np.argmin(rank_score))
-        return coils_list[bi], {"init_ms": float(info["init_ms"]), "best_k": bi, "fe_fb": float(info["fe_fb"][bi])}
+        if enforce_topology_guard and len(coils_list) > 1:
+            from lib import learned_regcoil as lrc
+
+            a_phys = float(minor_radius) if (minor_radius is not None and minor_radius > 1e-8) else 0.15
+            ax_xyz = rb.extract_interior_axis_xyz(r_cos, z_sin, nfp=int(nfp), sym=True, n_pts_per_fp=32, n_th=96)
+            for cand_i in np.argsort(rank_score):
+                cx_i, cy_i, cz_i, cur_i = coils_list[int(cand_i)]
+                rep_i = lrc.check_candidate_topology(
+                    cx_i, cy_i, cz_i, cur_i, r_cos, z_sin, ax_xyz, nfp=int(nfp), minor_radius=a_phys,
+                    sym=True, include_planarity=False,
+                )
+                if rep_i["topo_ok"]:
+                    bi = int(cand_i)
+                    break
+        return coils_list[bi], {
+            "init_ms": float(info["init_ms"]),
+            "best_k": bi,
+            "fe_fb": float(info["fe_fb"][bi]),
+            "raw_con": float(info["raw_con"][bi]),
+            "raw_fe": float(info["raw_fe"][bi]),
+        }
 
     return predict_best, sample_coilsets
 
@@ -1079,6 +1123,8 @@ def eval_single_suite(args) -> int:
         k_draw=args.k_draw, k_keep=args.k_keep, temp_z0=args.temp_z0,
         tighten_loose_reqs=(sk not in ("envelope_q0", "envelope_q1", "unseen_planarity", "unseen_bmax", "finite_beta")),
         extra_con_fn=extra_fn,
+        con_rank_weight=float(getattr(args, "con_rank_weight", 1.0)),
+        enforce_topology_guard=bool(getattr(args, "enforce_topo_guard", False)),
     )
 
     if sk == "id_60":
@@ -1193,8 +1239,15 @@ def eval_single_suite(args) -> int:
         qi = int(sk[-1])
         ood_insts, _ = rb.load_suite_npz(paths.DATA_CACHE_DIR / "ood_eval_suite.npz")
         ord_idx = sorted(range(len(ood_insts)), key=lambda i: (ood_insts[i].r_cos.shape, int(ood_insts[i].nfp), int(ood_insts[i].ncoils)))
-        sub = [ood_insts[i] for i in ord_idx[qi * 16 : (qi + 1) * 16]]
-        res, _ = eval_suite_tier_a(sub, f"{args.tag}-OOD-TA-q{qi}", pred_fn, rb.make_frozen_jax_lm_optimizer())
+        sub_orig_idx = ord_idx[qi * 16 : (qi + 1) * 16]
+        sub = [ood_insts[i] for i in sub_orig_idx]
+        # Preserve exact global seed = 1000 + orig_i (fixes shard-local seed nit!)
+        def _pred_global_seed(r_cos, z_sin, reqs, nfp, ncoils, seed=0, minor_radius=None):
+            loc_i = int(seed) - 1000
+            g_seed = 1000 + int(sub_orig_idx[loc_i]) if (0 <= loc_i < len(sub_orig_idx)) else int(seed)
+            return pred_fn(r_cos, z_sin, reqs, nfp, ncoils, seed=g_seed, minor_radius=minor_radius)
+
+        res, _ = eval_suite_tier_a(sub, f"{args.tag}-OOD-TA-q{qi}", _pred_global_seed, rb.make_frozen_jax_lm_optimizer())
     elif sk in ("holdout_30", "holdout_30_scaled"):
         mb_npz = paths.DATA_CACHE_DIR / "id_holdout_multibasin_suite.npz"
         mb_d = np.load(mb_npz, allow_pickle=False)
@@ -1689,6 +1742,8 @@ def parse_args():
     ap.add_argument("--with-lm", action="store_true")
     ap.add_argument("--with-desc", action="store_true")
     ap.add_argument("--desc-maxiter", type=int, default=400)
+    ap.add_argument("--con-rank-weight", type=float, default=1.0)
+    ap.add_argument("--enforce-topo-guard", action="store_true")
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--out", default=str(paths.ARTIFACTS_DIR / "eval_runs" / "ca_agla_v3_eval.json"))

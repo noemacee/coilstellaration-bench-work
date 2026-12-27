@@ -105,6 +105,30 @@ class TestLearnedRegcoilAPI(unittest.TestCase):
         self.assertFalse(rep_bad["linking_passed"])
         self.assertFalse(rep_bad["topo_ok"])
 
+    def test_port_full_torus_and_coupled_bmax_helpers(self):
+        from eval import research_bench as rb
+        from lib import ca_agla as ca
+
+        rc = np.zeros((3, 5), dtype=np.float64)
+        zs = np.zeros((3, 5), dtype=np.float64)
+        rc[0, 2] = 1.0
+        rc[1, 2] = 0.15
+        zs[1, 2] = 0.15
+        cx, cy, cz, cur = rb.circular_offset_init(rc, zs, nfp=3, ncoils=4, req_cp=0.7, minor_radius=0.15)
+
+        # Place port strictly in the phi < 0 mirror half-period (-phi_coil0):
+        # full-torus clearance MUST detect the mirror coil even when unique half-period coils are far away!
+        phi_mirror = -0.5 * np.pi / (3 * 4)
+        port_res = ca.measure_port_clearance_np(cx, cy, cz, port_r0=1.15, port_z0=0.0, port_phi=phi_mirror, minor_radius=0.15, nfp=3, sym=True)
+        self.assertLess(port_res["min_full_torus_a"], port_res["min_unique_a"])
+        self.assertLess(port_res["min_full_torus_a"], 0.35)
+
+        # Coupled B_max proxy strictly exceeds self-field alone due to positive mutual field superposition!
+        bm = ca.compute_coupled_bmax_np(cx, cy, cz, cur, minor_radius=0.15)
+        self.assertGreater(bm["b_mut_max"], 0.0)
+        self.assertGreater(bm["b_tot_max"], bm["b_self_max"])
+        self.assertAlmostEqual(bm["max_cur_ratio"], 1.0, places=5)
+
 
 if __name__ == "__main__":
     unittest.main()

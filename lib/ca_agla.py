@@ -791,6 +791,8 @@ def make_ca_physics_engine(
             "po": po,
             "co": co,
             "j_raw": j_raw_all,
+            "raw_fe_viol": po["raw_fe_viol"],
+            "raw_con_viol": co["raw_con_viol"],
         }
 
     def eval_supervision(
@@ -832,6 +834,8 @@ def make_ca_physics_engine(
             "j_fe_cap": j_fe_cap,
             "j_con_cap": j_con_cap,
             "j_raw": j_raw,
+            "raw_fe_viol": po["raw_fe_viol"],
+            "raw_con_viol": co["raw_con_viol"],
             "fe_max": po["fe_max"],
             "bn_rms": po["bn_rms"],
             "cc_min": co["cc_min"],
@@ -918,42 +922,90 @@ def make_unseen_port_cylinder_con_fn(
     port_radius_a: float = 0.45,
     p_geom: int = 48,
     weight: float = 3.0,
+    nfp: int = 1,
+    full_torus: bool = False,
 ):
     """Unseen Constraint-OOD #2: 3D Outboard Maintenance Port Cylinder keep-out corridor.
 
     Port axis starts at (port_r0*cos(port_phi), port_r0*sin(port_phi), port_z0) and extends radially
     outward along (cos(port_phi), sin(port_phi), 0). Coils must stay >= port_radius_a * a outside.
+    When `full_torus=True`, enforces clearance across ALL `2 * nfp * nc` stellarator-symmetry-expanded
+    coils (including the phi=0 mirror coil and adjacent field-period coils), not just unique half-period coils.
     """
     import jax
     import jax.numpy as jnp
 
     B_g, _, _, _ = rb.desc_fourier_basis(p_geom, scfm.COIL_ORDER)
+    nfp_c = max(1, min(int(nfp), af.NFP_MAX_AMP))
+    R_sym_np = af._R_TAB_NP[nfp_c, : 2 * nfp_c] if bool(full_torus) else None
 
     def _fn(C, cur, x_std, mask_c, a):
         dt = C.dtype
         B_j = jnp.asarray(B_g, dt)
         p_g = jnp.einsum("cdk,pk->cpd", C, B_j)  # (NC, P, 3)
+        if R_sym_np is not None:
+            R_sym_j = jnp.asarray(R_sym_np, dt)  # (2*nfp, 3, 3)
+            p_eval = jnp.einsum("sij,cpj->scpi", R_sym_j, p_g).reshape(-1, p_geom, 3)  # (2*nfp*NC, P, 3)
+            m_eval = jnp.tile(mask_c, (R_sym_np.shape[0],))  # (2*nfp*NC,)
+        else:
+            p_eval = p_g
+            m_eval = mask_c
         cph = jnp.asarray(math.cos(port_phi), dt)
         sph = jnp.asarray(math.sin(port_phi), dt)
         orig = jnp.asarray([port_r0 * math.cos(port_phi), port_r0 * math.sin(port_phi), port_z0], dt)
         dir_v = jnp.asarray([cph, sph, 0.0], dt)
-        rel = p_g - orig[None, None, :]
+        rel = p_eval - orig[None, None, :]
         # Projection onto half-ray s >= 0 (outboard corridor!)
         s_proj = jnp.maximum(jnp.sum(rel * dir_v[None, None, :], axis=-1), jnp.asarray(0.0, dt))
         closest = orig[None, None, :] + s_proj[:, :, None] * dir_v[None, None, :]
-        dist_a = jnp.sqrt(jnp.sum((p_g - closest) ** 2, axis=-1) + (jnp.asarray(1e-4, dt) * a) ** 2) / a
+        dist_a = jnp.sqrt(jnp.sum((p_eval - closest) ** 2, axis=-1) + (jnp.asarray(1e-4, dt) * a) ** 2) / a
         r_req = jnp.asarray(port_radius_a, dt)
         exc = jnp.maximum(r_req - dist_a, jnp.asarray(0.0, dt)) / jnp.maximum(r_req, jnp.asarray(0.1, dt))
-        m_f = mask_c.astype(dt)
+        m_f = m_eval.astype(dt)
         n_act = jnp.maximum(jnp.sum(m_f), jnp.asarray(1.0, dt))
         rms_v = jnp.maximum(jnp.sqrt(jnp.sum(m_f[:, None] * exc * exc) / (n_act * float(p_geom)) + jnp.asarray(1e-12, dt)) - jnp.asarray(1e-6, dt), jnp.asarray(0.0, dt))
-        flat = jnp.where(mask_c[:, None], exc, jnp.asarray(0.0, dt)).reshape(-1)
+        flat = jnp.where(m_eval[:, None], exc, jnp.asarray(0.0, dt)).reshape(-1)
         idx_m = jax.lax.stop_gradient(jnp.argmax(flat))
         max_v = flat[idx_m]
         c_port = jnp.asarray(0.5, dt) * (rms_v + max_v)
         return jnp.asarray([c_port], dt), jnp.asarray([weight], dt)
 
     return _fn
+
+
+def measure_port_clearance_np(
+    cx: np.ndarray,
+    cy: np.ndarray,
+    cz: np.ndarray,
+    port_r0: float,
+    port_z0: float,
+    port_phi: float,
+    minor_radius: float,
+    nfp: int = 1,
+    sym: bool = True,
+    n_pts: int = 128,
+) -> dict[str, float]:
+    """Measure exact Euclidean clearance (in units of a) to the 3D outboard port cylinder.
+
+    Returns both unique half-period (`min_unique_a`) and full-torus `2*nfp*nc` (`min_full_torus_a`)
+    clearances so mirror-coil intrusions across phi=0 are never hidden.
+    """
+    pts_u, _, _, _ = rb.eval_fourier_coils(cx, cy, cz, n_pts=n_pts)
+    pts_all = rb.expand_stellarator_symmetry(pts_u, nfp=int(nfp), sym=bool(sym))
+    orig = np.array([port_r0 * math.cos(port_phi), port_r0 * math.sin(port_phi), port_z0], dtype=np.float64)
+    dir_v = np.array([math.cos(port_phi), math.sin(port_phi), 0.0], dtype=np.float64)
+    a_safe = max(float(minor_radius), 1e-8)
+
+    def _min_d(pts_arr: np.ndarray) -> float:
+        rel = pts_arr - orig[None, None, :]
+        s_p = np.maximum(np.sum(rel * dir_v[None, None, :], axis=-1), 0.0)
+        closest = orig[None, None, :] + s_p[:, :, None] * dir_v[None, None, :]
+        return float(np.min(np.linalg.norm(pts_arr - closest, axis=-1)) / a_safe)
+
+    return {
+        "min_unique_a": _min_d(pts_u),
+        "min_full_torus_a": _min_d(pts_all),
+    }
 
 
 def make_unseen_bmax_lorentz_con_fn(
@@ -1017,6 +1069,50 @@ def make_unseen_bmax_lorentz_con_fn(
         return jnp.asarray([c_bm], dt), jnp.asarray([weight], dt)
 
     return _fn
+
+
+def compute_coupled_bmax_np(
+    cx: np.ndarray,
+    cy: np.ndarray,
+    cz: np.ndarray,
+    cur: np.ndarray,
+    minor_radius: float,
+    a_pack_over_a: float = 0.08,
+    p_geom: int = 48,
+) -> dict[str, float]:
+    """Exact NumPy mirror of `make_unseen_bmax_lorentz_con_fn` returning coupled `b_tot = b_self + b_mut`."""
+    p_g, d1_g, d2_g, _ = rb.eval_fourier_coils(cx, cy, cz, n_pts=p_geom)
+    a = max(float(minor_radius), 1e-8)
+    spd = np.sqrt(np.sum(d1_g * d1_g, axis=-1) + (1e-4 * a) ** 2)
+    kappa_a = (
+        np.sqrt(np.sum(np.cross(d1_g, d2_g) ** 2, axis=-1) + (1e-5 * a * a) ** 2)
+        / (np.maximum(spd, 0.08 * a) ** 3)
+        * a
+    )
+    abs_i = np.abs(np.asarray(cur, dtype=np.float64))
+    cur_rel = abs_i / max(float(np.mean(abs_i)), 1e-8)
+    ap = float(a_pack_over_a)
+    b_self = cur_rel[:, None] * (1.0 + 0.8 * ap * kappa_a)
+
+    nc = p_g.shape[0]
+    p_flat = p_g.reshape(-1, 3)
+    cur_pt = np.repeat(cur_rel, p_geom)
+    coil_of = np.repeat(np.arange(nc), p_geom)
+    b_mut = np.zeros_like(b_self)
+    for ci in range(nc):
+        qi = p_g[ci]
+        d2 = np.sum((qi[:, None, :] - p_flat[None, :, :]) ** 2, axis=-1)
+        ok = coil_of != ci
+        inv_d = np.where(ok[None, :], ap * cur_pt[None, :] / np.sqrt(d2 / (a * a) + ap * ap), 0.0)
+        b_mut[ci] = np.sum(inv_d, axis=-1) / float(p_geom) * 4.0
+
+    b_tot = b_self + b_mut
+    return {
+        "b_self_max": float(np.max(b_self)),
+        "b_mut_max": float(np.max(b_mut)),
+        "b_tot_max": float(np.max(b_tot)),
+        "max_cur_ratio": float(np.max(cur_rel)),
+    }
 
 
 # =============================================================================
@@ -1688,7 +1784,13 @@ def make_ca_agla_step_fn(engine: dict[str, Any], cfg: dict[str, Any], extra_con_
         v_next = jnp.where(is_outer, v_now, v_prev)
 
         carry_next = (x_next, h_next, S_new, Y_new, cnt_new, dx_actual, g_pde, lam_next, rho_next, v_next)
-        aux = {"dx_norm2": jnp.mean(dx_actual * dx_actual), "j_raw_in": ora_sg["j_raw"], "fe_in": ora_sg["po"]["fe_max"]}
+        aux = {
+            "dx_norm2": jnp.mean(dx_actual * dx_actual),
+            "j_raw_in": ora_sg["j_raw"],
+            "raw_fe_in": ora_sg["po"]["raw_fe_viol"],
+            "raw_con_in": ora_sg["co"]["raw_con_viol"],
+            "fe_in": ora_sg["po"]["fe_max"],
+        }
         return carry_next, aux
 
     return step_once
