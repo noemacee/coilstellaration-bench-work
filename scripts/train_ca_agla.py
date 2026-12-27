@@ -528,16 +528,18 @@ def make_ca_agla_predictor(
         jit_stage1[kc] = _s1
         return _s1
 
-    def _get_refine_range(K: int, nc_pad: int, n_fb: int, s_start: int, s_end: int):
-        kc = (int(K), int(nc_pad), int(n_fb), int(s_start), int(s_end))
+    def _get_refine_range(K: int, nc_pad: int, n_fb: int, s_start: int, s_end: int, has_cood_spec: bool = False):
+        kc = (int(K), int(nc_pad), int(n_fb), int(s_start), int(s_end), bool(has_cood_spec))
         if kc in jit_refine:
             return jit_refine[kc]
         if len(jit_refine) >= 48:
             jit_refine.clear()
 
         @jax.jit
-        def _ref(x_or_carry_k, base_1, sf_fb, sxyz_fb, snrm_fb, sda_fb, sze_fb, bn_fb, ctx_geom, axc, phi, msk, nfp_i, a_n, elong, reqs_j):
+        def _ref(x_or_carry_k, base_1, sf_fb, sxyz_fb, snrm_fb, sda_fb, sze_fb, bn_fb, ctx_geom, axc, phi, msk, nfp_i, a_n, elong, reqs_j, cood_spec_j):
             cs = ca.make_default_con_spec_jax(reqs_j, n_coils_pad=nc_pad, dtype=jnp.float32)
+            if has_cood_spec:
+                cs["cood_spec"] = cood_spec_j
 
             def _iter_key(raw_fe_v, raw_con_v, fe_v):
                 j_all = raw_fe_v + raw_con_v
@@ -546,7 +548,7 @@ def make_ca_agla_predictor(
 
             def _one(inp_i):
                 if arm in ("ca_agla", "arm_n0"):
-                    carry0 = ca.init_ca_carry(inp_i, cfg, n_con_slots=12) if s_start == 0 else inp_i
+                    carry0 = ca.init_ca_carry(inp_i, cfg, n_con_slots=20) if s_start == 0 else inp_i
                     x_init_i = carry0[0]
 
                     def _body(state_in, s_i):
@@ -614,6 +616,7 @@ def make_ca_agla_predictor(
         bn_target_fn: Callable | None = None,
         k_draw_override: int | None = None,
         beta_div: float = 1.5,
+        cood_spec: dict[str, np.ndarray] | None = None,
     ):
         t0 = time.perf_counter()
         rq = np.asarray(reqs, dtype=np.float64).copy()
@@ -687,11 +690,17 @@ def make_ca_agla_predictor(
         rq_j = jnp.asarray(rq, jnp.float32)
 
         n_fb_pts = cl_fb["surf_xyz"].shape[0]
+        has_cs = cood_spec is not None
+        if has_cs:
+            from eval import constraint_ood_bench as cood
+            cood_j = cood.constraint_spec_to_jax(cood_spec, dtype=jnp.float32)
+        else:
+            cood_j = jnp.float32(0.0)
         if kd > K and arm in ("ca_agla", "arm_n0") and m_steps > 4:
-            ref_coarse = _get_refine_range(kd, nc_pad, n_fb_pts, 0, 4)
+            ref_coarse = _get_refine_range(kd, nc_pad, n_fb_pts, 0, 4, has_cood_spec=has_cs)
             carry_c, loc_c, j_sup_c, j_raw_c, _, _, _ = ref_coarse(
                 x0_k, base_1_j, sf_fb_j, sxyz_fb_j, snrm_fb_j, sda_fb_j, sze_fb_j,
-                bn_fb_j, ctx_geom_j, ax_p_j, phi_p_j, msk_p_j, nfp_j, a_n_j, elong_j, rq_j,
+                bn_fb_j, ctx_geom_j, ax_p_j, phi_p_j, msk_p_j, nfp_j, a_n_j, elong_j, rq_j, cood_j,
             )
             sel = ca.select_repulsive_boltzmann_np(
                 np.asarray(loc_c)[:, :ncoils, :], np.asarray(j_sup_c), k_keep=int(K),
@@ -699,10 +708,10 @@ def make_ca_agla_predictor(
             )
             sel_j = jnp.asarray(sel)
             carry_sel = jax.tree_util.tree_map(lambda arr: arr[sel_j], carry_c)
-            ref_tail = _get_refine_range(int(K), nc_pad, n_fb_pts, 4, m_steps)
+            ref_tail = _get_refine_range(int(K), nc_pad, n_fb_pts, 4, m_steps, has_cood_spec=has_cs)
             _, loc_k, j_sup_k, j_raw_k, raw_fe_k, raw_con_k, fe_k = ref_tail(
                 carry_sel, base_1_j, sf_fb_j, sxyz_fb_j, snrm_fb_j, sda_fb_j, sze_fb_j,
-                bn_fb_j, ctx_geom_j, ax_p_j, phi_p_j, msk_p_j, nfp_j, a_n_j, elong_j, rq_j,
+                bn_fb_j, ctx_geom_j, ax_p_j, phi_p_j, msk_p_j, nfp_j, a_n_j, elong_j, rq_j, cood_j,
             )
         else:
             if kd > K:
@@ -715,10 +724,10 @@ def make_ca_agla_predictor(
                     beta_div=beta_div, raw_viols=np.asarray(rv0),
                 )
                 x0_k = x0_k[jnp.asarray(sel)]
-            ref_fn = _get_refine_range(int(K), nc_pad, n_fb_pts, 0, m_steps)
+            ref_fn = _get_refine_range(int(K), nc_pad, n_fb_pts, 0, m_steps, has_cood_spec=has_cs)
             _, loc_k, j_sup_k, j_raw_k, raw_fe_k, raw_con_k, fe_k = ref_fn(
                 x0_k, base_1_j, sf_fb_j, sxyz_fb_j, snrm_fb_j, sda_fb_j, sze_fb_j,
-                bn_fb_j, ctx_geom_j, ax_p_j, phi_p_j, msk_p_j, nfp_j, a_n_j, elong_j, rq_j,
+                bn_fb_j, ctx_geom_j, ax_p_j, phi_p_j, msk_p_j, nfp_j, a_n_j, elong_j, rq_j, cood_j,
             )
         loc_np = np.asarray(loc_k, dtype=np.float64)
         j_sup_np = np.asarray(j_sup_k, dtype=np.float64)
@@ -741,11 +750,12 @@ def make_ca_agla_predictor(
             "init_ms": ms,
         }
 
-    def predict_best(r_cos, z_sin, reqs, nfp: int, ncoils: int, seed: int = 0, minor_radius: float | None = None, bn_target_fn: Callable | None = None):
+    def predict_best(r_cos, z_sin, reqs, nfp: int, ncoils: int, seed: int = 0, minor_radius: float | None = None, bn_target_fn: Callable | None = None, cood_spec: dict[str, np.ndarray] | None = None):
         K_use = max(1, int(k_keep))
         coils_list, info = sample_coilsets(
             r_cos, z_sin, reqs, nfp, ncoils, K=K_use, seed=seed, minor_radius=minor_radius,
             bn_target_fn=bn_target_fn, k_draw_override=max(K_use, int(k_draw)),
+            cood_spec=cood_spec,
         )
         if float(con_rank_weight) > 1.0:
             # Geometry-margin-first ranking: prefer fully feasible (j_raw <= 1e-6),

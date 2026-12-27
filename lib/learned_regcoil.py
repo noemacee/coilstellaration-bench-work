@@ -430,10 +430,11 @@ class LearnedRegcoil:
         w_planar: float | None = None,
         extra_con_fn: Callable | None = None,
         bn_target_fn: Callable | None = None,
+        cood_spec: dict[str, np.ndarray] | None = None,
     ) -> tuple[list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]], np.ndarray, dict[str, Any]]:
         if self.mode == "agla":
-            if extra_con_fn is not None or bn_target_fn is not None:
-                raise ValueError("extra_con_fn and bn_target_fn require mode='constraint' (CA-AGLA v3.3).")
+            if extra_con_fn is not None or bn_target_fn is not None or cood_spec is not None:
+                raise ValueError("extra_con_fn, cood_spec, and bn_target_fn require mode='constraint' (CA-AGLA v3.3).")
             coils_list, sc_np, _ = self._agla_sample(
                 r_cos, z_sin, reqs, nfp=int(nfp), ncoils=int(ncoils), K=int(K), seed=int(seed), minor_radius=minor_radius
             )
@@ -446,6 +447,7 @@ class LearnedRegcoil:
                 r_cos, z_sin, reqs, nfp=int(nfp), ncoils=int(ncoils), K=int(K), seed=int(seed),
                 minor_radius=minor_radius, bn_target_fn=bn_target_fn,
                 k_draw_override=max(int(K), self.k_draw),
+                cood_spec=cood_spec,
             )
             j_raw = np.asarray(info["j_raw"], dtype=np.float64)
             raw_con = np.asarray(info["raw_con"], dtype=np.float64)
@@ -531,6 +533,7 @@ class LearnedRegcoil:
         enforce_topology_guard: bool = True,
         extra_con_fn: Callable | None = None,
         bn_target_fn: Callable | None = None,
+        cood_spec: dict[str, np.ndarray] | None = None,
     ) -> tuple[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray], dict[str, Any]]:
         """Generate a single topologically verified coilset `(cx, cy, cz, currents)` + diagnostics."""
         rc, zs, rq = validate_inputs(
@@ -538,14 +541,14 @@ class LearnedRegcoil:
         )
         K = self.k_select if k_samples is None else int(k_samples)
         con_key = 0 if (extra_con_fn is None and self.default_extra_con_fn is None) else id(extra_con_fn or self.default_extra_con_fn)
-        warm_sig = (self.mode, int(K), int(ncoils), con_key)
+        warm_sig = (self.mode, int(K), int(ncoils), con_key, cood_spec is not None)
         is_warm = (self.mode in ("fast", "steered")) or (warm_sig in self._warm_keys)
         t0 = time.perf_counter()
 
         coils_k, sc_k, cl = self._raw_sample_k(
             rc, zs, rq, nfp=int(nfp), ncoils=int(ncoils), K=K, seed=int(seed),
             minor_radius=minor_radius, steer_steps=steer_steps, w_planar=w_planar,
-            extra_con_fn=extra_con_fn, bn_target_fn=bn_target_fn,
+            extra_con_fn=extra_con_fn, bn_target_fn=bn_target_fn, cood_spec=cood_spec,
         )
         self._warm_keys.add(warm_sig)
         a_phys = float(minor_radius) if (minor_radius is not None and minor_radius > 1e-8) else (cl["minor_radius_n"] * cl["R0"])
@@ -643,6 +646,7 @@ class LearnedRegcoil:
         enforce_topology_guard: bool = True,
         extra_con_fn: Callable | None = None,
         bn_target_fn: Callable | None = None,
+        cood_spec: dict[str, np.ndarray] | None = None,
     ):
         """Drop-in DESC initializer: `eq -> (desc.coils.CoilSet, diagnostics)`."""
         from constellaration.geometry import surface_utils_desc
@@ -657,7 +661,7 @@ class LearnedRegcoil:
             minor_radius=a_val, sym=bool(eq.sym),
             k_samples=k_samples, steer_steps=steer_steps, w_planar=w_planar,
             enforce_topology_guard=enforce_topology_guard,
-            extra_con_fn=extra_con_fn, bn_target_fn=bn_target_fn,
+            extra_con_fn=extra_con_fn, bn_target_fn=bn_target_fn, cood_spec=cood_spec,
         )
         cs = rb.build_desc_coilset(cx, cy, cz, cur, nfp=int(eq.NFP), sym=bool(eq.sym))
         return cs, diag

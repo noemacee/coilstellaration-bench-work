@@ -532,10 +532,11 @@ def make_ca_physics_engine(
         phi_c=None,
         surf_xyz_cp=None,
         extra_con_fn: Callable | None = None,
+        surf_da=None,
     ):
         """Universal PHR-AL constraint oracle + pure-geometry intrinsic curve regularity (Nit #1)."""
         NC_CUR = C.shape[0]
-        nf_i, R_sym, _, m_sym = _sym_slice(nfp)
+        nf_i, R_sym, s_sym, m_sym = _sym_slice(nfp)
         m_f = mask_c.astype(dt)
         n_act = jnp.maximum(jnp.sum(m_f), jnp.asarray(1.0, dt))
         w_sc = m_sym[:, None] * m_f[None, :]
@@ -684,13 +685,23 @@ def make_ca_physics_engine(
         w_base = jnp.asarray([2.5, 2.5, 1.5, 2.5, 1.8, 1.8, 1.5, 1.5, 1.8], dt)
 
         # ---- 4. Arbitrary Test-Time Plug-and-Play Constraints (`extra_con_fn`) ----
+        c_vec = c_base
+        w_vec = w_base
         if extra_con_fn is not None:
             c_ext, w_ext = extra_con_fn(C, cur, x_std, mask_c, a)
-            c_vec = jnp.concatenate([c_base, jnp.asarray(c_ext, dt)], axis=0)
-            w_vec = jnp.concatenate([w_base, jnp.asarray(w_ext, dt)], axis=0)
-        else:
-            c_vec = c_base
-            w_vec = w_base
+            c_vec = jnp.concatenate([c_vec, jnp.asarray(c_ext, dt)], axis=0)
+            w_vec = jnp.concatenate([w_vec, jnp.asarray(w_ext, dt)], axis=0)
+        if "cood_spec" in con_spec:
+            from eval import constraint_ood_bench as cood
+
+            sda_use = jnp.ones((surf_xyz.shape[0],), dt) if surf_da is None else jnp.asarray(surf_da, dt)
+            c_ood, w_ood = cood.eval_constraint_spec_jax(
+                C, cur, mask_c, nfp, a, surf_xyz, sda_use, con_spec["cood_spec"],
+                B_g_j=B_g_j, dB_g_j=dB_g_j, d2B_g_j=d2B_g_j,
+                R_sym=R_sym, s_sym=s_sym, m_sym=m_sym,
+            )
+            c_vec = jnp.concatenate([c_vec, jnp.asarray(c_ood, dt)], axis=0)
+            w_vec = jnp.concatenate([w_vec, jnp.asarray(w_ood, dt)], axis=0)
 
         # Exact Powell-Hestenes-Rockafellar AL potential
         if lam_al is None:
@@ -776,7 +787,7 @@ def make_ca_physics_engine(
         def _con_fn(x_in):
             loc = base_loc + x_in * mode_std[None, :] + mode_mean[None, :]
             C, cur, a = _loc_to_C_cur(loc, ax_c, phi_c, mask_c, minor_radius_n)
-            co = eval_constraints_and_al(C, cur, x_in, mask_c, nfp, surf_xyz, a, con_spec, lam_al, rho_al, phi_c=phi_c, extra_con_fn=extra_con_fn)
+            co = eval_constraints_and_al(C, cur, x_in, mask_c, nfp, surf_xyz, a, con_spec, lam_al, rho_al, phi_c=phi_c, extra_con_fn=extra_con_fn, surf_da=surf_da)
             return co["phi_al"], co
 
         (_, po), g_pde = jax.value_and_grad(_pde_fn, has_aux=True)(x_std)
@@ -820,7 +831,7 @@ def make_ca_physics_engine(
         po = eval_pde(C, cur, mask_c, nfp, surf_xyz, surf_nrm, surf_da, bn_target, req_fe)
         co = eval_constraints_and_al(
             C, cur, x_std, mask_c, nfp, surf_xyz, a, con_spec, None, jnp.asarray(1.0, dt),
-            phi_c=phi_c, surf_xyz_cp=surf_xyz_cp, extra_con_fn=extra_con_fn,
+            phi_c=phi_c, surf_xyz_cp=surf_xyz_cp, extra_con_fn=extra_con_fn, surf_da=surf_da,
         )
         # Decoupled separately-capped supervision loss (v3.1: zero constraint gradient crushing!)
         j_fe_raw = w_sup_fe * po["h_fe_sup"]
@@ -1477,7 +1488,7 @@ def build_ca_step_features(
             jnp.arcsinh(co["c_rms"]),
             jnp.log1p(jnp.maximum(co["phi_al"], 0.0)),
             jnp.log(jnp.maximum(jnp.asarray(rho_al, jnp.float32), 1e-3)),
-            jnp.log1p(jnp.mean(jnp.asarray(lam_al, jnp.float32))),
+            jnp.log1p(jnp.sum(jnp.asarray(lam_al, jnp.float32)[:co["c_vec"].shape[0]]) / jnp.float32(max(int(co["c_vec"].shape[0]), 12))),
             cos_pg,
         ],
         jnp.float32,
@@ -1796,7 +1807,7 @@ def make_ca_agla_step_fn(engine: dict[str, Any], cfg: dict[str, Any], extra_con_
     return step_once
 
 
-def init_ca_carry(x0, cfg: dict[str, Any], n_con_slots: int = 12):
+def init_ca_carry(x0, cfg: dict[str, Any], n_con_slots: int = 20):
     """Initialize zero recurrent state, L-BFGS buffer, and PHR-AL carry for `x0 (NC, 46)`."""
     import jax.numpy as jnp
 
@@ -1904,7 +1915,7 @@ def make_classical_al_lbfgs_solver(
             loc = base_64 + x * ms_64[None, :] + mm_64[None, :]
             C, cur, a = eng["loc_to_C_cur"](loc, ax_64, phi_64, mask_c, a_64)
             po = eng["eval_pde"](C, cur, mask_c, nfp, sxyz_64, snrm_64, sda_64, bnt_64, rfe_64)
-            co = eng["eval_constraints_and_al"](C, cur, x, mask_c, nfp, sxyz_64, a, cs_64, lam, rho, phi_c=phi_64, extra_con_fn=extra_con_fn)
+            co = eng["eval_constraints_and_al"](C, cur, x, mask_c, nfp, sxyz_64, a, cs_64, lam, rho, phi_c=phi_64, extra_con_fn=extra_con_fn, surf_da=sda_64)
             j_raw = po["raw_fe_viol"] + co["raw_con_viol"]
             return po["l_pde_oracle"] + co["phi_al"], (co["c_vec"], co["c_max"], j_raw, po["fe_max"])
 
@@ -1997,7 +2008,7 @@ def make_classical_al_lbfgs_solver(
             Y_out = jnp.where(is_outer, jnp.zeros_like(Y_n), Y_n)
             return (x_n, g_out, f_out, S_out, Y_out, cnt_out, lam_n, rho_n, v_n, xb_n, kb_n), None
 
-        lam0 = jnp.zeros((12,), jnp.float64)
+        lam0 = jnp.zeros((20,), jnp.float64)
         rho0 = jnp.float64(c.get("rho_init", 8.0))
         (f0, aux0), g0 = vg(x0_64 * m_f, lam0, rho0)
         g0 = jnp.where(jnp.isfinite(g0), g0, 0.0) * m_f
@@ -2063,7 +2074,7 @@ def make_classical_al_cggn_solver(
                 loc = base_64 + x_in * ms_64[None, :] + mm_64[None, :]
                 C, cur, a = eng["loc_to_C_cur"](loc, ax_64, phi_64, mask_c, a_64)
                 po = eng["eval_pde"](C, cur, mask_c, nfp, sxyz_64, snrm_64, sda_64, bnt_64, rfe_64)
-                co = eng["eval_constraints_and_al"](C, cur, x_in, mask_c, nfp, sxyz_64, a, cs_64, lam, rho, phi_c=phi_64, extra_con_fn=extra_con_fn)
+                co = eng["eval_constraints_and_al"](C, cur, x_in, mask_c, nfp, sxyz_64, a, cs_64, lam, rho, phi_c=phi_64, extra_con_fn=extra_con_fn, surf_da=sda_64)
                 r_pde = sq_w_eff * po["r_hat"]
                 n_c = co["c_vec"].shape[0]
                 r_al = jnp.sqrt(co["w_vec"] / jnp.maximum(rho, 1e-4)) * jnp.maximum(0.0, lam[:n_c] + rho * co["c_vec"])
@@ -2106,7 +2117,7 @@ def make_classical_al_cggn_solver(
             loc_n = base_64 + x_n * ms_64[None, :] + mm_64[None, :]
             Cn, curn, an = eng["loc_to_C_cur"](loc_n, ax_64, phi_64, mask_c, a_64)
             po_n = eng["eval_pde"](Cn, curn, mask_c, nfp, sxyz_64, snrm_64, sda_64, bnt_64, rfe_64)
-            con_n = eng["eval_constraints_and_al"](Cn, curn, x_n, mask_c, nfp, sxyz_64, an, cs_64, lam, rho, phi_c=phi_64, extra_con_fn=extra_con_fn)
+            con_n = eng["eval_constraints_and_al"](Cn, curn, x_n, mask_c, nfp, sxyz_64, an, cs_64, lam, rho, phi_c=phi_64, extra_con_fn=extra_con_fn, surf_da=sda_64)
             k_cand = _iter_key(po_n["raw_fe_viol"] + con_n["raw_con_viol"], po_n["fe_max"])
             upd_b = k_cand < k_best
             xb_n = jnp.where(upd_b, x_n, x_best)
@@ -2121,12 +2132,12 @@ def make_classical_al_cggn_solver(
             v_n = jnp.where(is_outer, cm_n, v_prev)
             return (x_n, lam_n, rho_n, v_n, xb_n, kb_n), None
 
-        lam0 = jnp.zeros((12,), jnp.float64)
+        lam0 = jnp.zeros((20,), jnp.float64)
         rho0 = jnp.float64(c.get("rho_init", 8.0))
         loc_init = base_64 + (x0_64 * m_f) * ms_64[None, :] + mm_64[None, :]
         Ci, curi, ai = eng["loc_to_C_cur"](loc_init, ax_64, phi_64, mask_c, a_64)
         poi = eng["eval_pde"](Ci, curi, mask_c, nfp, sxyz_64, snrm_64, sda_64, bnt_64, rfe_64)
-        coni = eng["eval_constraints_and_al"](Ci, curi, x0_64 * m_f, mask_c, nfp, sxyz_64, ai, cs_64, lam0, rho0, phi_c=phi_64, extra_con_fn=extra_con_fn)
+        coni = eng["eval_constraints_and_al"](Ci, curi, x0_64 * m_f, mask_c, nfp, sxyz_64, ai, cs_64, lam0, rho0, phi_c=phi_64, extra_con_fn=extra_con_fn, surf_da=sda_64)
         k0 = _iter_key(poi["raw_fe_viol"] + coni["raw_con_viol"], poi["fe_max"])
         final_c, _ = jax.lax.scan(_gn_step, (x0_64 * m_f, lam0, rho0, jnp.float64(1e6), x0_64 * m_f, k0), jnp.arange(n_steps))
         return (final_c[4] * m_f).astype(jnp.float32)
