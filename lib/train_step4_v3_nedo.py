@@ -9,11 +9,11 @@ import optax
 import jax2onnx
 import onnx
 
+import paths as _paths
 import physics_loss
 
-DATA_PATH = Path.home() / "coilstellaration-work" / "data_cache" / "fixed_shape_train.npz"
-OUT_DIR = Path.home() / "coilstellaration-work" / "checkpoints"
-OUT_DIR.mkdir(parents=True, exist_ok=True)
+DATA_PATH = _paths.data_cache("fixed_shape_train.npz")
+OUT_DIR = _paths.CHECKPOINTS_DIR
 
 
 def load_data():

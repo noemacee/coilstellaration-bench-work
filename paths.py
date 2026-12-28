@@ -35,7 +35,6 @@ def lib_file(name: str) -> Path:
 def checkpoint(name: str) -> Path:
     candidates = [
         CHECKPOINTS_DIR / name,
-        Path.home() / "coilstellaration-work" / "checkpoints" / name,
         REPO_DIR / "checkpoints" / name,
     ]
     for c in candidates:
@@ -47,7 +46,6 @@ def checkpoint(name: str) -> Path:
 def data_cache(name: str) -> Path:
     candidates = [
         DATA_CACHE_DIR / name,
-        Path.home() / "coilstellaration-work" / "data_cache" / name,
         REPO_DIR / "data_cache" / name,
     ]
     for c in candidates:

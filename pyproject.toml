@@ -1,0 +1,50 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "learned-regcoil"
+version = "3.5.0"
+description = "CA-AGLA v3.5 & AGLA-Flow v2.5: Constraint-Agnostic Adjoint-Guided Flow Matching for Learned REGCOIL Stellarator Coil Design (DESC & SIMSOPT) + CoilStellaration-Bench Hybrid ONNX Solvers"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [{ name = "Noe Mace" }]
+keywords = [
+    "stellarator",
+    "fusion",
+    "coil-optimization",
+    "regcoil",
+    "flow-matching",
+    "desc",
+    "simsopt",
+    "jax",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Physics",
+]
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "jax>=0.4.25",
+]
+
+[project.optional-dependencies]
+desc = ["desc-opt>=0.12"]
+simsopt = ["simsopt>=1.5"]
+hub = ["huggingface-hub>=0.23"]
+onnx = ["onnxruntime>=1.18", "onnx>=1.16"]
+train = ["optax>=0.2.2"]
+dev = ["pytest>=7.4", "ruff>=0.4"]
+
+[tool.setuptools]
+py-modules = ["paths"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["lib*", "eval*"]
+namespaces = true

@@ -688,7 +688,31 @@ def make_ca_physics_engine(
         c_vec = c_base
         w_vec = w_base
         if extra_con_fn is not None:
-            c_ext, w_ext = extra_con_fn(C, cur, x_std, mask_c, a)
+            if getattr(extra_con_fn, "_uses_physical_ctx", False):
+                r0_m = jnp.asarray(con_spec.get("R0_m", 1.0), dt)
+                sda_u = jnp.ones((surf_xyz.shape[0],), dt) if surf_da is None else jnp.asarray(surf_da, dt)
+                con_ctx = {
+                    "pts_u_m": p_g * r0_m,
+                    "d1_u_m": d1_g * r0_m,
+                    "d2_u_m": d2_g * r0_m,
+                    "pts_all_m": p_all * r0_m,
+                    "cur_rel": cur,
+                    "C_norm": C,
+                    "x_std": x_std,
+                    "mask_c": jnp.asarray(mask_c, jnp.bool_),
+                    "mask_sym": (m_sym > jnp.asarray(0.5, dt)),
+                    "R_sym": R_sym,
+                    "s_sym": s_sym,
+                    "nfp": nfp,
+                    "R0_m": r0_m,
+                    "a_m": a * r0_m,
+                    "a_n": a,
+                    "surf_xyz_m": surf_xyz * r0_m,
+                    "surf_da_m2": sda_u * (r0_m * r0_m),
+                }
+                c_ext, w_ext = extra_con_fn(con_ctx, con_spec.get("con_params", None))
+            else:
+                c_ext, w_ext = extra_con_fn(C, cur, x_std, mask_c, a)
             c_vec = jnp.concatenate([c_vec, jnp.asarray(c_ext, dt)], axis=0)
             w_vec = jnp.concatenate([w_vec, jnp.asarray(w_ext, dt)], axis=0)
         if "cood_spec" in con_spec:
@@ -1827,8 +1851,8 @@ def make_ca_agla_step_fn(engine: dict[str, Any], cfg: dict[str, Any], extra_con_
         is_outer = ((step_idx + 1) % n_inner) == 0
         c_vec = ora_sg["co"]["c_vec"]
         v_now = ora_sg["co"]["c_max"]
-        n_c = c_vec.shape[0]
-        lam_cand = jnp.clip(jnp.maximum(0.0, lam_al[:n_c] + rho_al * c_vec), 0.0, lam_max)
+        n_c = min(int(c_vec.shape[0]), int(lam_al.shape[0]))
+        lam_cand = jnp.clip(jnp.maximum(0.0, lam_al[:n_c] + rho_al * c_vec[:n_c]), 0.0, lam_max)
         lam_padded = lam_al.at[:n_c].set(lam_cand)
         lam_next = jnp.where(is_outer, lam_padded, lam_al)
         need_rho = is_outer & (v_now > 1e-4) & (v_now > 0.75 * v_prev)

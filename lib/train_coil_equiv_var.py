@@ -4,8 +4,6 @@ import numpy as np
 import jax, jax.numpy as jnp
 import optax
 
-print("Devices:", jax.devices(), flush=True)
-
 N_MAX = 8
 S_MAX = 10  # max 2 * nfp (nfp <= 5)
 N_TH_C = 16

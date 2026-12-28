@@ -1,4 +1,5 @@
 import os
+import sys
 os.environ["JAX_PLATFORMS"] = "cpu"
 import numpy as np
 import orjson
@@ -6,7 +7,12 @@ from pathlib import Path
 from coilstellaration import data_utils
 from coilstellaration.machine_learning import train as ml_train
 
-OUT = Path.home() / "coilstellaration-work" / "data_cache" / "variable_shape_train.npz"
+REPO_DIR = Path(__file__).resolve().parent.parent
+if str(REPO_DIR) not in sys.path:
+    sys.path.insert(0, str(REPO_DIR))
+import paths
+
+OUT = paths.data_cache("variable_shape_train.npz")
 OUT.parent.mkdir(parents=True, exist_ok=True)
 
 df = data_utils.load_ml_baseline_dataframe(track="variable_shape", split="train")

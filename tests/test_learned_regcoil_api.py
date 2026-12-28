@@ -130,16 +130,193 @@ class TestLearnedRegcoilAPI(unittest.TestCase):
         self.assertAlmostEqual(bm["max_cur_ratio"], 1.0, places=5)
 
     def test_v35_constraint_mode_self_contained_metadata_contract(self):
-        """Verify LearnedRegcoil supports self-contained v3.5 checkpoints without requiring gen2_ckpt_path."""
+        """Verify LearnedRegcoil supports self-contained v3.5 checkpoints, safe .npz, DESC & SIMSOPT APIs."""
         import inspect
         from lib import learned_regcoil as lrc
 
         src = inspect.getsource(lrc.LearnedRegcoil._get_ca_predictor)
         self.assertIn("self_contained_stage1", src)
+        self.assertNotIn("from scripts", inspect.getsource(lrc))
+        sig_init = inspect.signature(lrc.LearnedRegcoil.__init__)
+        self.assertEqual(sig_init.parameters["mode"].default, "auto")
         sig = inspect.signature(lrc.LearnedRegcoil.init_coils)
-        self.assertIn("cood_spec", sig.parameters)
-        self.assertIn("extra_con_fn", sig.parameters)
-        self.assertIn("bn_target_fn", sig.parameters)
+        for k in ("cood_spec", "extra_con_fn", "bn_target_fn", "con_params"):
+            self.assertIn(k, sig.parameters)
+        sig_d = inspect.signature(lrc.LearnedRegcoil.init_from_desc)
+        for k in ("scale_currents_to_eq", "finite_beta", "con_params"):
+            self.assertIn(k, sig_d.parameters)
+        sig_s = inspect.signature(lrc.LearnedRegcoil.init_from_simsopt)
+        for k in ("quadpoints", "fix_first_current", "con_params"):
+            self.assertIn(k, sig_s.parameters)
+        self.assertTrue(hasattr(lrc.LearnedRegcoil, "from_pretrained"))
+
+    def test_import_has_no_omp_side_effect(self):
+        """Importing lib.learned_regcoil / lib.agla_infer must NEVER mutate OMP_NUM_THREADS."""
+        import os
+        import subprocess
+
+        env = {k: v for k, v in os.environ.items() if k not in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")}
+        env["OMP_NUM_THREADS"] = "16"
+        out = subprocess.check_output(
+            [
+                sys.executable,
+                "-c",
+                f"import os, sys; sys.path.insert(0, {str(REPO_DIR)!r}); "
+                "import lib.agla_infer, lib.learned_regcoil; "
+                "print(os.environ.get('OMP_NUM_THREADS'))",
+            ],
+            env=env,
+            text=True,
+        ).strip()
+        self.assertEqual(out, "16")
+
+    def test_safe_npz_checkpoint_roundtrip_and_mode_detection(self):
+        """Verify pickle-free .npz (allow_pickle=False) 0.0 bit-exact roundtrip and mode auto-detection."""
+        import tempfile
+        from lib import agla_infer as ai
+
+        rng = np.random.default_rng(123)
+        payload = {
+            "stage1_type": "agla_v25",
+            "cfg": {"p_bs": 64, "flag": True, "nested": [1, 2.5, None], "pair": (3, "ok")},
+            "params_ca": {"w": rng.normal(size=(4, 5)).astype(np.float32), "b": np.zeros((5,), dtype=np.float32)},
+            "params_gen2": {"params_late": {"k": rng.normal(size=(2, 3)).astype(np.float32)}},
+            "mode_mean": np.zeros((46,), dtype=np.float32),
+            "mode_std": np.ones((46,), dtype=np.float32),
+        }
+        with tempfile.TemporaryDirectory() as td:
+            p_npz = Path(td) / "ckpt.npz"
+            info = ai.save_safe_checkpoint(payload, p_npz)
+            self.assertEqual(info["n_arrays"], 5)
+            self.assertEqual(len(info["sha256"]), 64)
+            # Confirm strict allow_pickle=False compatibility
+            with np.load(p_npz, allow_pickle=False) as z:
+                self.assertIn("__meta_json__", z.files)
+            loaded = ai.load_checkpoint(p_npz)
+            self.assertEqual(loaded["stage1_type"], "agla_v25")
+            self.assertEqual(loaded["cfg"]["pair"], (3, "ok"))
+            self.assertIsNone(loaded["cfg"]["nested"][2])
+            self.assertEqual(float(np.max(np.abs(loaded["params_ca"]["w"] - payload["params_ca"]["w"]))), 0.0)
+            self.assertEqual(ai.detect_checkpoint_mode(loaded), "constraint")
+            self.assertEqual(ai.detect_checkpoint_mode({"params_fb": {}, "params_late": {}}), "agla")
+            self.assertEqual(ai.detect_checkpoint_mode({"params_ema": {}}), "steered")
+
+    def test_desc_double_fourier_to_rz_exact_identity(self):
+        """Pure-NumPy desc_surface_to_rz_arrays must match DESC DoubleFourierSeries to < 1e-13 on (th, phi)."""
+        from types import SimpleNamespace
+        from lib import learned_regcoil as lrc
+
+        rng = np.random.default_rng(7)
+        nfp = 4
+        # Build all valid stellarator-symmetric R (cos*cos, sin*sin) and Z (sin*cos, cos*sin) modes for M=3, N=3
+        r_modes, z_modes = [], []
+        for m in range(-3, 4):
+            for n in range(-3, 4):
+                if (m >= 0 and n >= 0) or (m < 0 and n < 0):
+                    r_modes.append([0, m, n])
+                elif (m <= 0 and n >= 0 and not (m == 0 and n == 0)) or (m >= 0 and n < 0):
+                    z_modes.append([0, m, n])
+        r_modes_a = np.array(r_modes, dtype=np.int64)
+        z_modes_a = np.array(z_modes, dtype=np.int64)
+        r_lmn = rng.normal(0.0, 0.05, size=(len(r_modes),))
+        r_lmn[r_modes.index([0, 0, 0])] = 5.5
+        z_lmn = rng.normal(0.0, 0.05, size=(len(z_modes),))
+
+        mock_surf = SimpleNamespace(
+            sym=True,
+            NFP=nfp,
+            R_basis=SimpleNamespace(modes=r_modes_a),
+            R_lmn=r_lmn,
+            Z_basis=SimpleNamespace(modes=z_modes_a),
+            Z_lmn=z_lmn,
+        )
+        r_cos, z_sin = lrc.desc_surface_to_rz_arrays(mock_surf)
+
+        # Evaluate both representations on an arbitrary 2D (theta, phi) grid
+        th = np.linspace(0.13, 5.9, 17)[:, None]
+        phi = np.linspace(0.07, 1.4, 13)[None, :]
+        R_desc = np.zeros((17, 13), dtype=np.float64)
+        for (_, m, n), c in zip(r_modes_a, r_lmn):
+            f_th = np.cos(m * th) if m >= 0 else np.sin((-m) * th)
+            f_ph = np.cos(n * nfp * phi) if n >= 0 else np.sin((-n) * nfp * phi)
+            R_desc += c * f_th * f_ph
+        Z_desc = np.zeros((17, 13), dtype=np.float64)
+        for (_, m, n), c in zip(z_modes_a, z_lmn):
+            f_th = np.cos(m * th) if m >= 0 else np.sin((-m) * th)
+            f_ph = np.cos(n * nfp * phi) if n >= 0 else np.sin((-n) * nfp * phi)
+            Z_desc += c * f_th * f_ph
+
+        N_max = (r_cos.shape[1] - 1) // 2
+        R_rz = np.zeros_like(R_desc)
+        Z_rz = np.zeros_like(Z_desc)
+        for m in range(r_cos.shape[0]):
+            for n in range(-N_max, N_max + 1):
+                ang = m * th - n * nfp * phi
+                R_rz += r_cos[m, n + N_max] * np.cos(ang)
+                Z_rz += z_sin[m, n + N_max] * np.sin(ang)
+
+        self.assertLess(float(np.max(np.abs(R_desc - R_rz))), 1e-13)
+        self.assertLess(float(np.max(np.abs(Z_desc - Z_rz))), 1e-13)
+
+    def test_simsopt_surface_and_coil_dofs_roundtrip(self):
+        """Verify pure-NumPy SIMSOPT SurfaceRZFourier & CurveXYZFourier DOF adapters are bit-exact."""
+        from lib import learned_regcoil as lrc
+
+        rng = np.random.default_rng(99)
+        rc_gt = rng.normal(0.0, 0.1, size=(4, 7))
+        zs_gt = rng.normal(0.0, 0.1, size=(4, 7))
+        rc_gt[0, :3] = 0.0
+        zs_gt[0, :4] = 0.0
+
+        class _MockSimsoptSurface:
+            nfp = 3
+            stellsym = True
+            mpol = 3
+            ntor = 3
+
+            def get_rc(self, m, n):
+                return float(rc_gt[m, n + 3])
+
+            def get_zs(self, m, n):
+                return float(zs_gt[m, n + 3])
+
+        rc_o, zs_o, nfp_o, sym_o = lrc.simsopt_surface_to_rz_arrays(_MockSimsoptSurface())
+        self.assertEqual((nfp_o, sym_o), (3, True))
+        self.assertEqual(float(np.max(np.abs(rc_o - rc_gt))), 0.0)
+        self.assertEqual(float(np.max(np.abs(zs_o - zs_gt))), 0.0)
+
+        cx = rng.normal(size=(5, 15))
+        cy = rng.normal(size=(5, 15))
+        cz = rng.normal(size=(5, 15))
+        dofs = lrc.desc_coils_to_simsopt_dofs(cx, cy, cz)
+        self.assertEqual(len(dofs), 5)
+        self.assertEqual(dofs[0].shape, (45,))
+        cx2, cy2, cz2 = lrc.simsopt_dofs_to_desc_coils(dofs, order=7)
+        self.assertEqual(float(np.max(np.abs(cx2 - cx))), 0.0)
+        self.assertEqual(float(np.max(np.abs(cy2 - cy))), 0.0)
+        self.assertEqual(float(np.max(np.abs(cz2 - cz))), 0.0)
+
+    def test_physical_constraint_decorator_and_strict_mode_errors(self):
+        """Verify @physical_constraint flag and that non-constraint modes reject cood_spec/con_params loudly."""
+        from lib import learned_regcoil as lrc
+
+        @lrc.physical_constraint
+        def _my_con(ctx, params):
+            return ctx["pts_u_m"][:1, 0, 0] - params["r_min"], np.ones((1,))
+
+        self.assertTrue(getattr(_my_con, "_uses_physical_ctx", False))
+
+        # Construct lightweight dummy instances without loading a real checkpoint to test strict rejection
+        dummy = object.__new__(lrc.LearnedRegcoil)
+        rc = np.zeros((3, 5))
+        zs = np.zeros((3, 5))
+        reqs = np.array([0.35, 0.70, 3.5, 0.01])
+        for m in ("agla", "fast", "steered"):
+            dummy.mode = m
+            with self.assertRaises(ValueError):
+                dummy._raw_sample_k(rc, zs, reqs, nfp=3, ncoils=4, K=1, seed=0, cood_spec={"active_mask": np.zeros(6)})
+            with self.assertRaises(ValueError):
+                dummy._raw_sample_k(rc, zs, reqs, nfp=3, ncoils=4, K=1, seed=0, con_params={"r_port": 0.4})
 
 
 if __name__ == "__main__":

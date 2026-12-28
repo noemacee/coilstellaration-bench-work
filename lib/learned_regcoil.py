@@ -1,35 +1,277 @@
 """Drop-In Topology-Guarded "Learned REGCOIL" Initializer for DESC & SIMSOPT Workflows.
 
-Hardened production interface wrapping our 3D Surface-Cloud Conditional Flow-Matching
-architecture (`lib/surface_cloud_fm.py`):
-  1. Deterministic FP32 inference by default (`fp32=True`, zero bf16 Tensor Core jitter).
-  2. Fast exact topological & physical gate filtering (`< 2 ms` per candidate on CPU):
-       - Gauss linking (`|Lk(coil_i, axis)| == 1`, `Lk(coil_i, coil_j) == 0`)
-       - Strictly outside plasma (`coils_outside_plasma`)
-       - Zero intra-coil self-intersection (`no_self_intersection`)
-       - Smooth parameterization (`anti_cusp_ok`, `min_spd_rat >= 0.18`)
-       - Bounded currents (`current_balance_ok`, `max|I|/mean|I| <= 3.0`)
-     Selection ALWAYS prioritizes topologically valid candidates before ranking by
-     physics potential, with automatic retry (`fast` mode) and safe `circular_offset`
-     fallback if every particle fails topology.
-  3. Explicit input-contract validation (`sym=True`, `1 <= nfp <= 8`, `2 <= ncoils <= 12`).
-  4. Native DESC `CoilSet` return (`init_from_desc`, `sample_basins_from_desc`) plus full
-     per-call diagnostics (wall time, linking, self-clearance, coil length `L/a`, `d_perp/a`).
+Production Python interface for Proxima Fusion magnet engineers wrapping:
+  - Unified `CA-AGLA v3.5` (`mode="constraint"`, default via `mode="auto"`):
+    Self-contained OOD-trained Stage-1 (`AGLA-Flow v2.5` 3-NFE prior) + `M=24`
+    Constraint-Agnostic neural-secant operator supporting arbitrary zero-shot
+    differentiable constraints (`@physical_constraint` + JAX-traced `con_params`)
+    and real finite-beta DESC virtual-casing equilibria (`finite_beta="auto"`).
+  - Fast Vacuum `AGLA-Flow v2.5` (`mode="agla"`):
+    Ultra-fast vacuum initializer (`~18 ms` GPU / `~44–90 ms` 1-core CPU).
+  - Pure / M3-Steered Surface-Cloud Flow (`mode="fast"` / `mode="steered"`).
+
+Engineering guarantees:
+  1. ZERO import-time `OMP_NUM_THREADS` or global thread-pool mutations.
+  2. Safe pickle-free `.npz` (`allow_pickle=False`) checkpoint loading with
+     legacy `.pkl` fallback and single-load initialization.
+  3. Zero `constellaration` dependency for DESC & SIMSOPT I/O (pure-NumPy
+     Ptolemy Double-Fourier conversion + native `desc` / `simsopt` adapters).
+  4. Fast exact 6-gate topological & physical filtering (`< 2 ms` on CPU):
+     Gauss linking (`|Lk(coil_i, axis)| == 1`, `Lk(coil_i, coil_j) == 0`),
+     coils strictly outside plasma, zero self-intersection, anti-cusp guard,
+     bounded currents, and safe `circular_offset` fallback if all draws fail.
+  5. Explicit input-contract validation (`sym=True`, strict errors when
+     constraint arguments are passed to vacuum-only modes).
 """
 
 from __future__ import annotations
 
 import math
-import pickle
 import time
 from pathlib import Path
 from typing import Any, Callable
 
 import numpy as np
 
+import paths
 from eval import research_bench as rb
+from lib import agla_infer as ai
+from lib import ca_agla as ca
 from lib import surface_cloud_fm as scfm
+from lib.agla_infer import physical_constraint
 
+DEFAULT_HF_REPO_ID = "noemacee/learned-regcoil-ca-agla"
+
+PRETRAINED_MODELS: dict[str, dict[str, Any]] = {
+    "ca-agla-v3.5": {
+        "npz": "ca_agla_v35.npz",
+        "pkl": "ca_agla_v35.pkl",
+        "mode": "constraint",
+        "sha256_npz": "89caa57387aee4f0f0b9a56e48a5c9f38a985cfc4528406e5eb36748f55180e8",
+    },
+    "ca_agla_v35": {
+        "npz": "ca_agla_v35.npz",
+        "pkl": "ca_agla_v35.pkl",
+        "mode": "constraint",
+        "sha256_npz": "89caa57387aee4f0f0b9a56e48a5c9f38a985cfc4528406e5eb36748f55180e8",
+    },
+    "agla-flow-v2.5": {
+        "npz": "agla_flow_v25.npz",
+        "pkl": "agla_flow_v25.pkl",
+        "mode": "agla",
+        "sha256_npz": "21ab715a67395d6bc201f36b3970957c36ebe9273b809ace5230742a9b9ac321",
+    },
+    "agla_flow_v25": {
+        "npz": "agla_flow_v25.npz",
+        "pkl": "agla_flow_v25.pkl",
+        "mode": "agla",
+        "sha256_npz": "21ab715a67395d6bc201f36b3970957c36ebe9273b809ace5230742a9b9ac321",
+    },
+}
+
+__all__ = [
+    "DEFAULT_HF_REPO_ID",
+    "PRETRAINED_MODELS",
+    "LearnedRegcoil",
+    "physical_constraint",
+    "validate_inputs",
+    "check_candidate_topology",
+    "select_best_topologically_valid",
+    "desc_surface_to_rz_arrays",
+    "simsopt_surface_to_rz_arrays",
+    "desc_coils_to_simsopt_dofs",
+    "simsopt_dofs_to_desc_coils",
+    "coils_to_simsopt",
+]
+
+
+# =============================================================================
+# 1. Pure-NumPy DESC & SIMSOPT Geometry Adapters (Zero `constellaration` Dep!)
+# =============================================================================
+
+def desc_surface_to_rz_arrays(surface: Any) -> tuple[np.ndarray, np.ndarray]:
+    """Convert a stellarator-symmetric DESC `FourierRZToroidalSurface` to `(r_cos, z_sin)` tables.
+
+    Pure-NumPy exact Ptolemy double-Fourier -> double-angle transform matching
+    `desc.vmec_utils.ptolemy_identity_rev` and `constellaration.geometry.surface_utils_desc`:
+      R(theta, zeta) = sum_{m, n} r_cos[m, n + N_max] * cos(m*theta - n*NFP*zeta)
+      Z(theta, zeta) = sum_{m, n} z_sin[m, n + N_max] * sin(m*theta - n*NFP*zeta)
+    Requires ZERO `constellaration` or `desc` runtime imports.
+    """
+    if not bool(getattr(surface, "sym", True)):
+        raise ValueError(
+            "desc_surface_to_rz_arrays requires stellarator symmetry (`surface.sym=True`)."
+        )
+    modes_r = np.asarray(surface.R_basis.modes, dtype=np.int64)
+    r_lmn = np.asarray(surface.R_lmn, dtype=np.float64).reshape(-1)
+    modes_z = np.asarray(surface.Z_basis.modes, dtype=np.int64)
+    z_lmn = np.asarray(surface.Z_lmn, dtype=np.float64).reshape(-1)
+
+    m_r, n_r = modes_r[:, 1], modes_r[:, 2]
+    m_z, n_z = modes_z[:, 1], modes_z[:, 2]
+    M_max = int(max(np.max(np.abs(m_r)) if m_r.size else 0, np.max(np.abs(m_z)) if m_z.size else 0))
+    N_max = int(max(np.max(np.abs(n_r)) if n_r.size else 0, np.max(np.abs(n_z)) if n_z.size else 0))
+
+    r_cos = np.zeros((M_max + 1, 2 * N_max + 1), dtype=np.float64)
+    z_sin = np.zeros((M_max + 1, 2 * N_max + 1), dtype=np.float64)
+
+    # R basis (sym='cos'): cos(|m| th) cos(|n| NFP ze) for m>=0,n>=0; sin(|m| th) sin(|n| NFP ze) for m<0,n<0
+    for m, n, val in zip(m_r, n_r, r_lmn):
+        val_f = float(val)
+        if val_f == 0.0:
+            continue
+        if m == 0 and n == 0:
+            r_cos[0, N_max] += val_f
+        elif m == 0 and n > 0:
+            # cos(n*phi) = cos(0*th - n*phi)
+            r_cos[0, N_max + n] += val_f
+        elif m > 0 and n == 0:
+            # cos(m*th) = cos(m*th - 0*phi)
+            r_cos[m, N_max] += val_f
+        elif m > 0 and n > 0:
+            # cos(m*th)*cos(n*phi) = 0.5*[cos(m*th - n*phi) + cos(m*th + n*phi)]
+            r_cos[m, N_max + n] += 0.5 * val_f
+            r_cos[m, N_max - n] += 0.5 * val_f
+        elif m < 0 and n < 0:
+            mp, np_ = -m, -n
+            # sin(mp*th)*sin(np_*phi) = 0.5*[cos(mp*th - np_*phi) - cos(mp*th + np_*phi)]
+            r_cos[mp, N_max + np_] += 0.5 * val_f
+            r_cos[mp, N_max - np_] -= 0.5 * val_f
+        else:
+            raise ValueError(f"Non-stellarator-symmetric R mode (m={m}, n={n}) encountered in sym=True surface.")
+
+    # Z basis (sym='sin'): sin(|m| th) cos(|n| NFP ze) for m<0,n>=0; cos(|m| th) sin(|n| NFP ze) for m>=0,n<0
+    for m, n, val in zip(m_z, n_z, z_lmn):
+        val_f = float(val)
+        if val_f == 0.0:
+            continue
+        if m == 0 and n < 0:
+            np_ = -n
+            # sin(np_*phi) = -sin(0*th - np_*phi)
+            z_sin[0, N_max + np_] -= val_f
+        elif m < 0 and n == 0:
+            mp = -m
+            # sin(mp*th) = sin(mp*th - 0*phi)
+            z_sin[mp, N_max] += val_f
+        elif m < 0 and n > 0:
+            mp, np_ = -m, n
+            # sin(mp*th)*cos(np_*phi) = 0.5*[sin(mp*th - np_*phi) + sin(mp*th + np_*phi)]
+            z_sin[mp, N_max + np_] += 0.5 * val_f
+            z_sin[mp, N_max - np_] += 0.5 * val_f
+        elif m > 0 and n < 0:
+            mp, np_ = m, -n
+            # cos(mp*th)*sin(np_*phi) = 0.5*[sin(mp*th + np_*phi) - sin(mp*th - np_*phi)]
+            z_sin[mp, N_max - np_] += 0.5 * val_f
+            z_sin[mp, N_max + np_] -= 0.5 * val_f
+        else:
+            raise ValueError(f"Non-stellarator-symmetric Z mode (m={m}, n={n}) encountered in sym=True surface.")
+
+    return r_cos, z_sin
+
+
+def simsopt_surface_to_rz_arrays(surface: Any) -> tuple[np.ndarray, np.ndarray, int, bool]:
+    """Extract `(r_cos, z_sin, nfp, sym)` from a `simsopt.geo.SurfaceRZFourier` (pure NumPy)."""
+    nfp = int(surface.nfp)
+    sym = bool(surface.stellsym)
+    if not sym:
+        raise ValueError("simsopt_surface_to_rz_arrays requires stellarator symmetry (`surface.stellsym=True`).")
+    mpol = int(surface.mpol)
+    ntor = int(surface.ntor)
+    r_cos = np.zeros((mpol + 1, 2 * ntor + 1), dtype=np.float64)
+    z_sin = np.zeros((mpol + 1, 2 * ntor + 1), dtype=np.float64)
+    for m in range(mpol + 1):
+        for n in range(-ntor, ntor + 1):
+            if m == 0 and n < 0:
+                continue
+            r_cos[m, n + ntor] = float(surface.get_rc(m, n))
+            if not (m == 0 and n == 0):
+                z_sin[m, n + ntor] = float(surface.get_zs(m, n))
+    return r_cos, z_sin, nfp, sym
+
+
+def desc_coils_to_simsopt_dofs(
+    cx: np.ndarray, cy: np.ndarray, cz: np.ndarray
+) -> list[np.ndarray]:
+    """Convert DESC FourierXYZ arrays `[sN..s1, c0, c1..cN]` to SIMSOPT `CurveXYZFourier` DOF vectors `[c0, s1, c1, ..., sN, cN]`."""
+    cx = np.asarray(cx, dtype=np.float64)
+    cy = np.asarray(cy, dtype=np.float64)
+    cz = np.asarray(cz, dtype=np.float64)
+    nc, m_len = cx.shape
+    order = (m_len - 1) // 2
+
+    def _one_axis(arr_1d: np.ndarray) -> np.ndarray:
+        out = np.zeros(m_len, dtype=np.float64)
+        out[0] = arr_1d[order]
+        for k in range(1, order + 1):
+            out[2 * k - 1] = arr_1d[order - k]
+            out[2 * k] = arr_1d[order + k]
+        return out
+
+    return [
+        np.concatenate([_one_axis(cx[i]), _one_axis(cy[i]), _one_axis(cz[i])], axis=0)
+        for i in range(nc)
+    ]
+
+
+def simsopt_dofs_to_desc_coils(
+    dofs_list: list[np.ndarray] | np.ndarray, order: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Inverse of `desc_coils_to_simsopt_dofs`: SIMSOPT `CurveXYZFourier` DOFs -> `(cx, cy, cz)`."""
+    m_len = 2 * int(order) + 1
+    nc = len(dofs_list)
+    cx = np.zeros((nc, m_len), dtype=np.float64)
+    cy = np.zeros((nc, m_len), dtype=np.float64)
+    cz = np.zeros((nc, m_len), dtype=np.float64)
+    for i in range(nc):
+        dofs = np.asarray(dofs_list[i], dtype=np.float64).reshape(-1)
+        if dofs.shape[0] != 3 * m_len:
+            raise ValueError(f"Expected {3 * m_len} DOFs for order={order}; got {dofs.shape[0]}.")
+        for out_a, seg in ((cx[i], dofs[:m_len]), (cy[i], dofs[m_len : 2 * m_len]), (cz[i], dofs[2 * m_len : 3 * m_len])):
+            out_a[order] = seg[0]
+            for k in range(1, int(order) + 1):
+                out_a[order - k] = seg[2 * k - 1]
+                out_a[order + k] = seg[2 * k]
+    return cx, cy, cz
+
+
+def coils_to_simsopt(
+    cx: np.ndarray,
+    cy: np.ndarray,
+    cz: np.ndarray,
+    currents: np.ndarray,
+    nfp: int,
+    sym: bool = True,
+    quadpoints: int = 64,
+    fix_first_current: bool = False,
+):
+    """Build native SIMSOPT `(coils, base_curves, base_currents)` from `(cx, cy, cz, currents)`."""
+    from simsopt.field import Current, coils_via_symmetries
+    from simsopt.geo import CurveXYZFourier
+
+    cx = np.asarray(cx, dtype=np.float64)
+    cy = np.asarray(cy, dtype=np.float64)
+    cz = np.asarray(cz, dtype=np.float64)
+    cur = np.asarray(currents, dtype=np.float64).reshape(-1)
+    order = (cx.shape[-1] - 1) // 2
+    dofs_list = desc_coils_to_simsopt_dofs(cx, cy, cz)
+
+    base_curves = []
+    base_currents = []
+    cur_scale = max(float(np.mean(np.abs(cur))), 1.0)
+    for i, dofs_i in enumerate(dofs_list):
+        cv = CurveXYZFourier(quadpoints=int(quadpoints), order=int(order))
+        cv.set_dofs(dofs_i)
+        base_curves.append(cv)
+        base_currents.append(Current(float(cur[i]) / cur_scale) * cur_scale)
+    if fix_first_current and base_currents:
+        base_currents[0].fix_all()
+    coils = coils_via_symmetries(base_curves, base_currents, int(nfp), bool(sym))
+    return coils, base_curves, base_currents
+
+
+# =============================================================================
+# 2. Input Validation & Fast 6-Gate Topological Guard
+# =============================================================================
 
 def validate_inputs(
     r_cos: np.ndarray,
@@ -95,7 +337,6 @@ def check_candidate_topology(
             "max_dperp_over_a": float("nan"),
         }
 
-    # Cheapest checks first (currents, cusps, coil length) before heavier linking/segment checks!
     abs_i = np.abs(np.asarray(cur, dtype=np.float64))
     mean_abs_i = float(np.mean(abs_i))
     cur_bal = float(np.max(abs_i) / max(mean_abs_i, 1e-12))
@@ -107,7 +348,6 @@ def check_candidate_topology(
     spd_rat = spd / np.maximum(np.mean(spd, axis=-1, keepdims=True), 1e-12)
     anti_cusp_ok = bool(float(np.min(spd_rat)) >= 0.18)
 
-    # Fast exact coil length directly from d1_g
     dt = 2.0 * math.pi / float(n_pts_geom)
     mean_len_a = float(np.mean(np.sum(spd, axis=-1) * dt) / max(float(minor_radius), 1e-8))
     length_ok = bool(mean_len_a <= 60.0)
@@ -142,11 +382,7 @@ def select_best_topologically_valid(
     scores: np.ndarray,
     topo_reports: list[dict[str, Any]],
 ) -> tuple[int | None, int]:
-    """Select lowest-score candidate strictly among topologically valid (`topo_ok`) entries.
-
-    Returns `(best_idx_or_None, n_topo_valid)`. Never picks an unlinked/interlocked coilset
-    when ANY topologically valid candidate exists!
-    """
+    """Select lowest-score candidate strictly among topologically valid (`topo_ok`) entries."""
     valid_indices = [i for i, rep in enumerate(topo_reports) if rep.get("topo_ok", False)]
     if not valid_indices:
         return None, 0
@@ -154,37 +390,134 @@ def select_best_topologically_valid(
     return int(best_i), len(valid_indices)
 
 
+def _extract_desc_surface_and_minor_radius(eq_or_surface: Any) -> tuple[Any, np.ndarray, np.ndarray, float, int, bool, bool]:
+    """Accept either a DESC `Equilibrium` or `FourierRZToroidalSurface` cleanly."""
+    is_eq = hasattr(eq_or_surface, "surface")
+    surf = eq_or_surface.surface if is_eq else eq_or_surface
+    r_cos, z_sin = desc_surface_to_rz_arrays(surf)
+    nfp = int(getattr(eq_or_surface, "NFP", getattr(surf, "NFP")))
+    sym = bool(getattr(eq_or_surface, "sym", getattr(surf, "sym", True)))
+    if hasattr(eq_or_surface, "compute"):
+        a_val = abs(float(np.asarray(eq_or_surface.compute("a")["a"])))
+    else:
+        cl_tmp = scfm.extract_surface_cloud(r_cos, z_sin, nfp=nfp, sym=sym, n_th=16, n_ze=16, canonical_arclength=False)
+        a_val = float(cl_tmp["minor_radius_n"] * cl_tmp["R0"])
+    return surf, r_cos, z_sin, a_val, nfp, sym, is_eq
+
+
+def _scale_desc_currents_to_eq(
+    eq: Any,
+    cx: np.ndarray,
+    cy: np.ndarray,
+    cz: np.ndarray,
+    cur: np.ndarray,
+    nfp: int,
+    sym: bool,
+    B_plasma_xyz: np.ndarray | None = None,
+    xyz_ref: np.ndarray | None = None,
+    B_eq_ref: np.ndarray | None = None,
+    da_ref: np.ndarray | None = None,
+) -> tuple[np.ndarray, float, float]:
+    """Align toroidal sign & scale coil currents in physical Amperes to match `eq`'s boundary field."""
+    from desc.grid import LinearGrid
+
+    if xyz_ref is None or B_eq_ref is None or da_ref is None:
+        grid = LinearGrid(rho=np.array([1.0]), M=12, N=12, NFP=int(nfp), sym=False)
+        dat = eq.compute(["R", "phi", "Z", "B", "|e_theta x e_zeta|"], grid=grid)
+        R_e, phi_e, Z_e = np.asarray(dat["R"]), np.asarray(dat["phi"]), np.asarray(dat["Z"])
+        cph, sph = np.cos(phi_e), np.sin(phi_e)
+        xyz_ref = np.stack([R_e * cph, R_e * sph, Z_e], axis=-1)
+        B_cyl = np.asarray(dat["B"])
+        B_eq_ref = np.stack([B_cyl[:, 0] * cph - B_cyl[:, 1] * sph, B_cyl[:, 0] * sph + B_cyl[:, 1] * cph, B_cyl[:, 2]], axis=-1)
+        da_ref = np.asarray(dat["|e_theta x e_zeta|"])
+
+    B_target = B_eq_ref if B_plasma_xyz is None else (B_eq_ref - B_plasma_xyz)
+    w = da_ref / max(float(np.sum(da_ref)), 1e-12)
+    bbar_tgt = float(np.sum(w * np.linalg.norm(B_target, axis=-1)))
+    if not np.isfinite(bbar_tgt) or bbar_tgt <= 1e-6:
+        return cur, 1.0, 0.0
+
+    cs_tmp = rb.build_desc_coilset(cx, cy, cz, cur, nfp=int(nfp), sym=bool(sym))
+    B_c = np.asarray(
+        cs_tmp.compute_magnetic_field(np.asarray(xyz_ref, dtype=np.float64), source_grid=LinearGrid(N=96), basis="xyz"),
+        dtype=np.float64,
+    )
+    bbar_c = float(np.sum(w * np.linalg.norm(B_c, axis=-1)))
+    if not np.isfinite(bbar_c) or bbar_c <= 1e-12:
+        return cur, 1.0, bbar_tgt
+    dot_sign = float(np.sum(w * np.sum(B_c * B_target, axis=-1)))
+    s_tor = 1.0 if dot_sign >= 0.0 else -1.0
+    scale_I = s_tor * bbar_tgt / bbar_c
+    return cur * scale_I, float(scale_I), bbar_tgt
+
+
+def _build_desc_finite_beta_context(
+    eq: Any, r_cos: np.ndarray, z_sin: np.ndarray, nfp: int, ncoils: int, req_cp: float, a_val: float
+) -> tuple[Callable, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
+    """Compute exact DESC virtual-casing `B_plasma` & sign-safe `bn_target_fn` for a finite-beta equilibrium."""
+    from desc.grid import LinearGrid
+    from desc.integrals import compute_B_plasma
+
+    beta_vol = float(np.asarray(eq.compute("<beta>_vol")["<beta>_vol"]))
+    grid_eval = LinearGrid(rho=np.array([1.0]), M=24, N=24, NFP=int(nfp), sym=False)
+    grid_src = LinearGrid(rho=np.array([1.0]), M=24, N=24, NFP=int(nfp), sym=False)
+    dat_e = eq.compute(["R", "phi", "Z", "B", "n_rho", "|e_theta x e_zeta|"], grid=grid_eval)
+    R_e, phi_e, Z_e = np.asarray(dat_e["R"]), np.asarray(dat_e["phi"]), np.asarray(dat_e["Z"])
+    cph, sph = np.cos(phi_e), np.sin(phi_e)
+    xyz_e = np.stack([R_e * cph, R_e * sph, Z_e], axis=-1)
+    B_cyl = np.asarray(dat_e["B"])
+    B_eq_xyz = np.stack([B_cyl[:, 0] * cph - B_cyl[:, 1] * sph, B_cyl[:, 0] * sph + B_cyl[:, 1] * cph, B_cyl[:, 2]], axis=-1)
+    n_cyl = np.asarray(dat_e["n_rho"])
+    n_xyz = np.stack([n_cyl[:, 0] * cph - n_cyl[:, 1] * sph, n_cyl[:, 0] * sph + n_cyl[:, 1] * cph, n_cyl[:, 2]], axis=-1)
+    n_xyz = n_xyz / np.maximum(np.linalg.norm(n_xyz, axis=-1, keepdims=True), 1e-12)
+    da_e = np.asarray(dat_e["|e_theta x e_zeta|"])
+
+    Bp_cyl = np.asarray(compute_B_plasma(eq, eval_grid=grid_eval, source_grid=grid_src))
+    Bp_xyz = np.stack([Bp_cyl[:, 0] * cph - Bp_cyl[:, 1] * sph, Bp_cyl[:, 0] * sph + Bp_cyl[:, 1] * cph, Bp_cyl[:, 2]], axis=-1)
+
+    # Detect exact toroidal field sign with a <1 ms circular-offset reference coilset (same polarity as local_to_desc_coils)
+    cx0, cy0, cz0, cur0 = rb.circular_offset_init(r_cos, z_sin, nfp=int(nfp), ncoils=int(ncoils), req_cp=float(req_cp), minor_radius=float(a_val))
+    cs0 = rb.build_desc_coilset(cx0, cy0, cz0, cur0, nfp=int(nfp), sym=True)
+    B_c0 = np.asarray(
+        cs0.compute_magnetic_field(np.asarray(xyz_e, dtype=np.float64), source_grid=LinearGrid(N=64), basis="xyz"),
+        dtype=np.float64,
+    )
+    bn_ref, _, _ = ca.compute_finite_beta_bn_target_np(B_c0, B_eq_xyz, Bp_xyz, n_xyz, da_e)
+    R0 = max(abs(float(r_cos[0, (r_cos.shape[1] - 1) // 2])), 1e-8)
+    xyz_ref_n = xyz_e / R0
+
+    def _bn_fn(th_fb, ze_fb, s_xyz_n, s_nrm, s_da):
+        d2 = np.sum((s_xyz_n[:, None, :] - xyz_ref_n[None, :, :]) ** 2, axis=-1)
+        nn = np.argmin(d2, axis=-1)
+        return bn_ref[nn]
+
+    return _bn_fn, xyz_e, B_eq_xyz, Bp_xyz, da_e, beta_vol
+
+
+# =============================================================================
+# 3. Hardened `LearnedRegcoil` Production Class
+# =============================================================================
+
 class LearnedRegcoil:
     """Hardened 3D Surface-Cloud Conditional Flow-Matching "Learned REGCOIL" Initializer.
 
-    Four recommended operating modes:
-      - `mode="fast"` (Pure Unsteered Flow, e.g. `fm_gen3_maxmargin_hit.pkl`):
-          Single-shot `K=1` 12-step Heun ODE (`~13 ms` GPU / `~116 ms` 1-core CPU) with
-          automatic `K=4` unsteered retry ONLY if draw 0 fails topological gates. Zero
-          test-time optimization inside.
-      - `mode="agla"` (Adjoint-Guided Late-Activation Flow, e.g. `agla_flow_v25.pkl`):
+    Operating modes (auto-detected by default via `mode="auto"`):
+      - `mode="constraint"` (Unified `CA-AGLA v3.5`, e.g. `ca_agla_v35.npz`):
+          Self-contained OOD-trained Stage-1 (`AGLA-Flow v2.5` 3-NFE shared-encoder prior) +
+          `M=24` Constraint-Agnostic neural-secant operator (`p_con_v35_diag`). Supports arbitrary
+          zero-shot differentiable constraints via `@physical_constraint` + JAX-traced `con_params`
+          (zero XLA recompile across parameter sweeps) and real finite-beta virtual casing
+          (`finite_beta="auto"`). Warm GPU latency: `~70 ms` (`K=1`) / `~559 ms` (`K=16`).
+      - `mode="agla"` (Fast Vacuum `AGLA-Flow v2.5`, e.g. `agla_flow_v25.npz`):
           Zero-search `K=1` 1-pass early flow + late ODE + `M=1..2` Dual-Adjoint VJP
-          (`~12–20 ms` GPU / `~44–90 ms` 1-core CPU, supports `nfp <= 12`, `nc <= 16`)
-          with automatic `K=4` retry on rare topology fails. Best default for fast
-          vacuum stellarator initialization (`DESC-1000`, `OOD-64 s40`).
-      - `mode="constraint"` (Unified Constraint-Agnostic AGLA v3.5 / v3.3, e.g. `ca_agla_v35.pkl`):
-          Self-contained OOD-trained Stage-1 (`AGLA-Flow v2.5` 3-NFE shared-encoder prior in `v3.5`,
-          or unblurred 6-Heun `gen2` prior in `v3.3`) + `M=24` recurrent neural-secant operator with
-          per-DOF unit-normalized diagonal constraint curvature preconditioning (`p_con_v35_diag`).
-          Supports arbitrary zero-shot test-time constraints (`extra_con_fn` or `cood_spec`) and
-          finite-beta plasma normal fields (`bn_target_fn`) with geometry-margin-first selection
-          (`con_rank_weight=10.0`) and strict 6-gate topology filtering (`~0.56 s` warm GPU at
-          `K=16`; zero external `gen2_ckpt_path` needed for self-contained `v3.5` checkpoints).
-      - `mode="steered"` (M3 Physics-Steered Flow, e.g. `fm_gen2_phys_align.pkl`):
-          `K=8` parallel ODE draws + 28 preconditioned latent-space Biot-Savart/clearance
-          Adam steps (`~110 ms` GPU), strictly filtered by exact 6-gate topology before
-          picking best-of-K. Also supports `w_planar > 0` for zero-retraining quasi-planar steering.
+          (`~18 ms` GPU / `~44–90 ms` 1-core CPU, supports `nfp <= 12`, `nc <= 16`).
+      - `mode="fast"` / `mode="steered"` (Pure / M3-Steered Surface-Cloud Flow).
     """
 
     def __init__(
         self,
         ckpt_path: str | Path,
-        mode: str = "steered",
+        mode: str = "auto",
         fp32: bool = True,
         n_steps: int = 12,
         method: str = "heun",
@@ -203,9 +536,11 @@ class LearnedRegcoil:
         k_draw: int | None = None,
         con_rank_weight: float = 10.0,
         extra_con_fn: Callable | None = None,
+        n_con_slots: int = 32,
+        verbose_compile: bool = False,
     ) -> None:
-        if mode not in ("fast", "steered", "agla", "constraint"):
-            raise ValueError(f"mode must be 'fast', 'steered', 'agla', or 'constraint'; got {mode!r}")
+        if mode not in ("auto", "fast", "steered", "agla", "constraint"):
+            raise ValueError(f"mode must be 'auto', 'fast', 'steered', 'agla', or 'constraint'; got {mode!r}")
 
         import jax
         import jax.numpy as jnp
@@ -214,14 +549,17 @@ class LearnedRegcoil:
             jax.config.update("jax_default_matmul_precision", "highest")
 
         self.ckpt_path = Path(ckpt_path)
-        self.mode = mode
+        ckpt = ai.load_checkpoint(self.ckpt_path)
+        resolved_mode = ai.detect_checkpoint_mode(ckpt) if mode == "auto" else str(mode)
+
+        self.mode = resolved_mode
         self.fp32 = bool(fp32)
         self.n_steps = int(n_steps)
         self.method = str(method)
-        default_k = 1 if mode in ("fast", "agla") else (16 if mode == "constraint" else 8)
+        default_k = 1 if resolved_mode in ("fast", "agla") else (16 if resolved_mode == "constraint" else 8)
         self.k_select = int(k_select if k_select is not None else default_k)
-        self.k_draw = int(k_draw if k_draw is not None else max(self.k_select, 16 if mode == "constraint" else self.k_select))
-        self.steer_steps = int(steer_steps if steer_steps is not None else (0 if mode in ("fast", "agla", "constraint") else 28))
+        self.k_draw = int(k_draw if k_draw is not None else self.k_select)
+        self.steer_steps = int(steer_steps if steer_steps is not None else (0 if resolved_mode in ("fast", "agla", "constraint") else 28))
         self.steer_lr = float(steer_lr)
         self.w_planar = float(w_planar)
         self.tighten_loose_reqs = bool(tighten_loose_reqs)
@@ -232,19 +570,20 @@ class LearnedRegcoil:
         self.skip_if_feasible = bool(skip_if_feasible)
         self.con_rank_weight = float(con_rank_weight)
         self.default_extra_con_fn = extra_con_fn
+        self.n_con_slots = max(20, int(n_con_slots))
+        self.verbose_compile = bool(verbose_compile)
         self.gen2_ckpt_path = (
             Path(gen2_ckpt_path)
             if gen2_ckpt_path is not None
             else (self.ckpt_path.parent / "fm_gen2_phys_align.pkl")
         )
-        self.max_nfp = 12 if mode in ("agla", "constraint") else 8
-        self.max_ncoils = 16 if mode in ("agla", "constraint") else scfm.NC_MAX
+        self.max_nfp = 12 if resolved_mode in ("agla", "constraint") else 8
+        self.max_ncoils = 16 if resolved_mode in ("agla", "constraint") else scfm.NC_MAX
         self._warm_keys: set[tuple[Any, ...]] = set()
+        self._ckpt_cache: dict[str, Any] | None = None
 
-        if mode == "agla":
-            from scripts.train_agla_flow import make_agla_predictor
-
-            self._agla_pred, self._agla_sample, self.cfg = make_agla_predictor(
+        if resolved_mode == "agla":
+            self._agla_pred, self._agla_sample, self.cfg = ai.make_agla_predictor(
                 self.ckpt_path,
                 fb_steps=self.fb_steps,
                 skip_if_feasible=self.skip_if_feasible,
@@ -252,29 +591,27 @@ class LearnedRegcoil:
                 k_select=self.k_select,
                 temp_z0=self.temp_z0,
                 fp32_exact=self.fp32,
+                ckpt_dict=ckpt,
+                verbose_compile=self.verbose_compile,
             )
             self._params = None
             self._sampler_cache = {}
             self._ca_pred_cache: dict[int, tuple[Any, Any]] = {}
             return
 
-        if mode == "constraint":
+        if resolved_mode == "constraint":
             self._params = None
             self._sampler_cache = {}
             self._ca_pred_cache = {}
-            with self.ckpt_path.open("rb") as f:
-                ck_meta = pickle.load(f)
-            self.cfg = dict(ck_meta.get("cfg", {}))
-            self.stage1_type = str(ck_meta.get("stage1_type", self.cfg.get("stage1_type", "gen2")))
-            self.self_contained_stage1 = bool("params_gen2" in ck_meta and "cfg_g2" in ck_meta)
+            self._ckpt_cache = ckpt
+            self.cfg = dict(ckpt.get("cfg", {}))
+            self.stage1_type = str(ckpt.get("stage1_type", self.cfg.get("stage1_type", "gen2")))
+            self.self_contained_stage1 = bool("params_gen2" in ckpt and "cfg_g2" in ckpt)
             self._get_ca_predictor(self.default_extra_con_fn)
             return
 
-        with self.ckpt_path.open("rb") as f:
-            ckpt = pickle.load(f)
         self.cfg = dict(ckpt["cfg"])
         if self.fp32:
-            # Deterministic FP32 inference eliminates bf16 Tensor Core nondeterminism!
             self.cfg["use_bf16"] = False
         raw_p = ckpt["params_ema_final"] if (use_final_ema and "params_ema_final" in ckpt) else ckpt["params_ema"]
         self._params = jax.tree_util.tree_map(lambda x: jnp.asarray(x, jnp.float32), raw_p)
@@ -283,14 +620,58 @@ class LearnedRegcoil:
         self._eval_phys_one = scfm.make_differentiable_physics_loss_fn(p_bs=32, p_geom=48)
         self._sampler_cache: dict[tuple[int, int, float], Any] = {}
 
-        # Warm up primary K (and retry K in fast mode) so latency measurements are warm
-        warm_ks = sorted({self.k_select, self.retry_k_on_topo_fail} if mode == "fast" else {self.k_select})
+        warm_ks = sorted({self.k_select, self.retry_k_on_topo_fail} if resolved_mode == "fast" else {self.k_select})
         for kw in warm_ks:
             self._warmup_k(kw, self.steer_steps, self.w_planar)
 
     @classmethod
     def from_checkpoint(cls, ckpt_path: str | Path, **kwargs) -> "LearnedRegcoil":
         return cls(ckpt_path=ckpt_path, **kwargs)
+
+    @classmethod
+    def from_pretrained(
+        cls,
+        name_or_path: str | Path = "ca-agla-v3.5",
+        repo_id: str | None = None,
+        revision: str | None = None,
+        **kwargs,
+    ) -> "LearnedRegcoil":
+        """Load a pretrained `LearnedRegcoil` checkpoint from local disk or Hugging Face Hub.
+
+        Resolves in order:
+          1. Direct filesystem path (`name_or_path` if it exists).
+          2. Local artifacts cache (`$HQ_ARTIFACTS_DIR/checkpoints/<name>.npz`, fallback `.pkl`).
+          3. Hugging Face Hub download (`huggingface_hub.hf_hub_download`) if installed.
+        """
+        p_direct = Path(name_or_path)
+        if p_direct.exists():
+            return cls(ckpt_path=p_direct, **kwargs)
+
+        key = str(name_or_path).strip().lower()
+        spec = PRETRAINED_MODELS.get(key)
+        if spec is None:
+            raise FileNotFoundError(
+                f"Checkpoint {name_or_path!r} not found on disk and not a known alias "
+                f"({sorted(PRETRAINED_MODELS.keys())})."
+            )
+
+        for fname in (spec["npz"], spec["pkl"]):
+            local_p = paths.CHECKPOINTS_DIR / fname
+            if local_p.exists():
+                return cls(ckpt_path=local_p, **kwargs)
+
+        hf_repo = repo_id or DEFAULT_HF_REPO_ID
+        try:
+            from huggingface_hub import hf_hub_download
+        except ImportError as exc:
+            raise FileNotFoundError(
+                f"Local checkpoint not found in {paths.CHECKPOINTS_DIR} ({spec['npz']}). "
+                f"Install `huggingface-hub` (`pip install 'learned-regcoil[hub]'`) to download "
+                f"automatically from {hf_repo}, or pass a local `.npz` path to `LearnedRegcoil(path)`."
+            ) from exc
+
+        dl_path = hf_hub_download(repo_id=hf_repo, filename=spec["npz"], revision=revision)
+        return cls(ckpt_path=dl_path, **kwargs)
 
     @staticmethod
     def _pad_nc(arr: np.ndarray, nc: int) -> np.ndarray:
@@ -401,12 +782,10 @@ class LearnedRegcoil:
         """Fetch or build a cached CA-AGLA v3.5 / v3.3 predictor keyed by `id(extra_con_fn)`."""
         key = 0 if extra_con_fn is None else id(extra_con_fn)
         if key not in self._ca_pred_cache:
-            from scripts.train_ca_agla import make_ca_agla_predictor
-
             if len(self._ca_pred_cache) >= 8:
                 self._ca_pred_cache.clear()
             g2_arg = None if getattr(self, "self_contained_stage1", False) else self.gen2_ckpt_path
-            self._ca_pred_cache[key] = make_ca_agla_predictor(
+            self._ca_pred_cache[key] = ai.make_ca_agla_predictor(
                 self.ckpt_path,
                 g2_arg,
                 arm="ca_agla",
@@ -418,6 +797,9 @@ class LearnedRegcoil:
                 extra_con_fn=extra_con_fn,
                 con_rank_weight=self.con_rank_weight,
                 enforce_topology_guard=False,  # LearnedRegcoil applies exact lazy 6-gate guard below
+                ckpt_dict=self._ckpt_cache,
+                n_con_slots=self.n_con_slots,
+                verbose_compile=self.verbose_compile,
             )
         return self._ca_pred_cache[key]
 
@@ -436,10 +818,13 @@ class LearnedRegcoil:
         extra_con_fn: Callable | None = None,
         bn_target_fn: Callable | None = None,
         cood_spec: dict[str, np.ndarray] | None = None,
+        con_params: Any = None,
     ) -> tuple[list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]], np.ndarray, dict[str, Any]]:
         if self.mode == "agla":
-            if extra_con_fn is not None or bn_target_fn is not None or cood_spec is not None:
-                raise ValueError("extra_con_fn, cood_spec, and bn_target_fn require mode='constraint' (CA-AGLA v3.5 / v3.3).")
+            if extra_con_fn is not None or bn_target_fn is not None or cood_spec is not None or con_params is not None:
+                raise ValueError(
+                    "extra_con_fn, con_params, cood_spec, and bn_target_fn require mode='constraint' (CA-AGLA v3.5)."
+                )
             coils_list, sc_np, _ = self._agla_sample(
                 r_cos, z_sin, reqs, nfp=int(nfp), ncoils=int(ncoils), K=int(K), seed=int(seed), minor_radius=minor_radius
             )
@@ -452,7 +837,7 @@ class LearnedRegcoil:
                 r_cos, z_sin, reqs, nfp=int(nfp), ncoils=int(ncoils), K=int(K), seed=int(seed),
                 minor_radius=minor_radius, bn_target_fn=bn_target_fn,
                 k_draw_override=max(int(K), self.k_draw),
-                cood_spec=cood_spec,
+                cood_spec=cood_spec, con_params=con_params,
             )
             j_raw = np.asarray(info["j_raw"], dtype=np.float64)
             raw_con = np.asarray(info["raw_con"], dtype=np.float64)
@@ -469,8 +854,10 @@ class LearnedRegcoil:
                 sc_np = j_sup + 1e3 * (j_raw > 1e-6).astype(np.float64)
             cl = scfm.extract_surface_cloud(r_cos, z_sin, nfp=int(nfp), sym=True, n_th=16, n_ze=16, minor_radius=minor_radius, canonical_arclength=False)
             return coils_list, sc_np, cl
-        if extra_con_fn is not None or bn_target_fn is not None:
-            raise ValueError(f"extra_con_fn and bn_target_fn require mode='constraint'; got mode={self.mode!r}.")
+        if extra_con_fn is not None or bn_target_fn is not None or cood_spec is not None or con_params is not None:
+            raise ValueError(
+                f"extra_con_fn, con_params, cood_spec, and bn_target_fn require mode='constraint'; got mode={self.mode!r}."
+            )
         import jax
         import jax.numpy as jnp
 
@@ -539,6 +926,7 @@ class LearnedRegcoil:
         extra_con_fn: Callable | None = None,
         bn_target_fn: Callable | None = None,
         cood_spec: dict[str, np.ndarray] | None = None,
+        con_params: Any = None,
     ) -> tuple[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray], dict[str, Any]]:
         """Generate a single topologically verified coilset `(cx, cy, cz, currents)` + diagnostics."""
         rc, zs, rq = validate_inputs(
@@ -546,7 +934,7 @@ class LearnedRegcoil:
         )
         K = self.k_select if k_samples is None else int(k_samples)
         con_key = 0 if (extra_con_fn is None and self.default_extra_con_fn is None) else id(extra_con_fn or self.default_extra_con_fn)
-        warm_sig = (self.mode, int(K), int(ncoils), con_key, cood_spec is not None)
+        warm_sig = (self.mode, int(K), int(ncoils), con_key, cood_spec is not None, con_params is not None)
         is_warm = (self.mode in ("fast", "steered")) or (warm_sig in self._warm_keys)
         t0 = time.perf_counter()
 
@@ -554,6 +942,7 @@ class LearnedRegcoil:
             rc, zs, rq, nfp=int(nfp), ncoils=int(ncoils), K=K, seed=int(seed),
             minor_radius=minor_radius, steer_steps=steer_steps, w_planar=w_planar,
             extra_con_fn=extra_con_fn, bn_target_fn=bn_target_fn, cood_spec=cood_spec,
+            con_params=con_params,
         )
         self._warm_keys.add(warm_sig)
         a_phys = float(minor_radius) if (minor_radius is not None and minor_radius > 1e-8) else (cl["minor_radius_n"] * cl["R0"])
@@ -571,8 +960,6 @@ class LearnedRegcoil:
         t_topo0 = time.perf_counter()
         ax_xyz = rb.extract_interior_axis_xyz(rc, zs, nfp=int(nfp), sym=True, n_pts_per_fp=32, n_th=96)
 
-        # Lazy-sorted topological filtering: inspect candidates in ascending potential order and
-        # STOP on the very first candidate passing all 6 exact gates (exact same winner, ~8x faster!).
         def _pick_first_valid(c_list, s_arr):
             order = sorted(range(len(c_list)), key=lambda i: float(s_arr[i]) if np.isfinite(s_arr[i]) else float("inf"))
             n_checked = 0
@@ -584,7 +971,6 @@ class LearnedRegcoil:
                     sym=True, include_planarity=False,
                 )
                 if rep_i["topo_ok"]:
-                    # Compute exact planarity only once for the selected winner
                     pts_w, d1_w, d2_w, d3_w = rb.eval_fourier_coils(cx_i, cy_i, cz_i, n_pts=64)
                     pl_w = rb.coil_planarity_metrics(pts_w, minor_radius=a_phys, d1=d1_w, d2=d2_w, d3=d3_w)
                     rep_i["max_dperp_over_a"] = float(pl_w["max_dperp_over_a"])
@@ -596,13 +982,13 @@ class LearnedRegcoil:
         k_eval_total = K
         retried = False
 
-        # In fast K=1 mode, if the single unsteered draw failed linking/topology, retry K=retry_k_on_topo_fail!
         if best_j is None and K == 1 and self.retry_k_on_topo_fail > 1:
             retried = True
             coils_r, sc_r, _ = self._raw_sample_k(
                 rc, zs, rq, nfp=int(nfp), ncoils=int(ncoils), K=self.retry_k_on_topo_fail,
                 seed=int(seed) + 77777, minor_radius=minor_radius, steer_steps=steer_steps, w_planar=w_planar,
                 extra_con_fn=extra_con_fn, bn_target_fn=bn_target_fn, cood_spec=cood_spec,
+                con_params=con_params,
             )
             best_r, rep_r, n_chk_r = _pick_first_valid(coils_r, sc_r)
             k_eval_total += self.retry_k_on_topo_fail
@@ -614,7 +1000,6 @@ class LearnedRegcoil:
         if best_j is not None and chosen_rep is not None:
             chosen = coils_k[best_j]
         else:
-            # Guaranteed-linked circular-offset safety net so engineers NEVER receive an unlinked coilset!
             fallback_used = True
             chosen = rb.circular_offset_init(
                 rc, zs, nfp=int(nfp), ncoils=int(ncoils), req_cp=float(rq[1]), minor_radius=a_phys, coil_order=7
@@ -652,23 +1037,59 @@ class LearnedRegcoil:
         extra_con_fn: Callable | None = None,
         bn_target_fn: Callable | None = None,
         cood_spec: dict[str, np.ndarray] | None = None,
+        con_params: Any = None,
+        scale_currents_to_eq: bool = True,
+        finite_beta: bool | str = "auto",
     ):
-        """Drop-in DESC initializer: `eq -> (desc.coils.CoilSet, diagnostics)`."""
-        from constellaration.geometry import surface_utils_desc
+        """Drop-in DESC initializer: `eq_or_surface -> (desc.coils.CoilSet, diagnostics)` (zero `constellaration` dep)."""
+        _, r_cos, z_sin, a_val, nfp, sym, is_eq = _extract_desc_surface_and_minor_radius(eq)
+        rq_arr = np.asarray(reqs, dtype=np.float64)
 
-        sm = surface_utils_desc.from_desc_fourier_rz_toroidal_surface(eq.surface)
-        r_cos = np.asarray(sm.r_cos, dtype=np.float64)
-        z_sin = np.asarray(sm.z_sin, dtype=np.float64)
-        a_val = abs(float(np.asarray(eq.compute("a")["a"])))
+        fb_active = False
+        beta_vol = 0.0
+        xyz_fb = B_eq_fb = Bp_fb = da_fb = None
+        bn_fn_use = bn_target_fn
+
+        if is_eq and bn_fn_use is None and self.mode == "constraint" and finite_beta in (True, "auto"):
+            want_fb = (finite_beta is True)
+            if finite_beta == "auto":
+                try:
+                    b_try = float(np.asarray(eq.compute("<beta>_vol")["<beta>_vol"]))
+                    want_fb = np.isfinite(b_try) and abs(b_try) > 1e-4
+                except Exception:
+                    want_fb = False
+            if want_fb:
+                bn_fn_use, xyz_fb, B_eq_fb, Bp_fb, da_fb, beta_vol = _build_desc_finite_beta_context(
+                    eq, r_cos, z_sin, nfp=nfp, ncoils=int(ncoils), req_cp=float(rq_arr[1]), a_val=a_val
+                )
+                fb_active = True
+
         (cx, cy, cz, cur), diag = self.init_coils(
-            r_cos, z_sin, np.asarray(reqs, dtype=np.float64),
-            nfp=int(eq.NFP), ncoils=int(ncoils), seed=int(seed),
-            minor_radius=a_val, sym=bool(eq.sym),
+            r_cos, z_sin, rq_arr,
+            nfp=nfp, ncoils=int(ncoils), seed=int(seed),
+            minor_radius=a_val, sym=sym,
             k_samples=k_samples, steer_steps=steer_steps, w_planar=w_planar,
             enforce_topology_guard=enforce_topology_guard,
-            extra_con_fn=extra_con_fn, bn_target_fn=bn_target_fn, cood_spec=cood_spec,
+            extra_con_fn=extra_con_fn, bn_target_fn=bn_fn_use, cood_spec=cood_spec,
+            con_params=con_params,
         )
-        cs = rb.build_desc_coilset(cx, cy, cz, cur, nfp=int(eq.NFP), sym=bool(eq.sym))
+
+        cur_scale_factor = 1.0
+        target_b_t = 0.0
+        if is_eq and scale_currents_to_eq:
+            try:
+                cur, cur_scale_factor, target_b_t = _scale_desc_currents_to_eq(
+                    eq, cx, cy, cz, cur, nfp=nfp, sym=sym,
+                    B_plasma_xyz=Bp_fb, xyz_ref=xyz_fb, B_eq_ref=B_eq_fb, da_ref=da_fb,
+                )
+            except Exception:
+                pass
+
+        diag["finite_beta_active"] = fb_active
+        diag["beta_vol"] = float(beta_vol)
+        diag["current_scale_amp_factor"] = float(cur_scale_factor)
+        diag["target_B_mean_T"] = float(target_b_t)
+        cs = rb.build_desc_coilset(cx, cy, cz, cur, nfp=nfp, sym=sym)
         return cs, diag
 
     def sample_basins_from_desc(
@@ -682,24 +1103,22 @@ class LearnedRegcoil:
         w_planar: float | None = None,
         extra_con_fn: Callable | None = None,
         bn_target_fn: Callable | None = None,
+        cood_spec: dict[str, np.ndarray] | None = None,
+        con_params: Any = None,
+        scale_currents_to_eq: bool = True,
     ) -> list[tuple[Any, dict[str, Any]]]:
-        """Sample deduplicated, topologically valid distinct coil basins for a DESC equilibrium."""
-        from constellaration.geometry import surface_utils_desc
-
-        sm = surface_utils_desc.from_desc_fourier_rz_toroidal_surface(eq.surface)
-        r_cos = np.asarray(sm.r_cos, dtype=np.float64)
-        z_sin = np.asarray(sm.z_sin, dtype=np.float64)
-        a_val = abs(float(np.asarray(eq.compute("a")["a"])))
-        nfp = int(eq.NFP)
+        """Sample deduplicated, topologically valid distinct coil basins for a DESC equilibrium or surface."""
+        _, r_cos, z_sin, a_val, nfp, sym, is_eq = _extract_desc_surface_and_minor_radius(eq)
         rc, zs, rq = validate_inputs(
-            r_cos, z_sin, np.asarray(reqs, dtype=np.float64), nfp=nfp, ncoils=ncoils, sym=bool(eq.sym),
+            r_cos, z_sin, np.asarray(reqs, dtype=np.float64), nfp=nfp, ncoils=ncoils, sym=sym,
             max_nfp=self.max_nfp, max_ncoils=self.max_ncoils,
         )
 
         coils_k, sc_k, _ = self._raw_sample_k(
             rc, zs, rq, nfp=nfp, ncoils=int(ncoils), K=int(k_samples), seed=int(seed),
             minor_radius=a_val, w_planar=w_planar,
-            extra_con_fn=extra_con_fn, bn_target_fn=bn_target_fn,
+            extra_con_fn=extra_con_fn, bn_target_fn=bn_target_fn, cood_spec=cood_spec,
+            con_params=con_params,
         )
         ax_xyz = rb.extract_interior_axis_xyz(rc, zs, nfp=nfp, sym=True, n_pts_per_fp=32, n_th=96)
 
@@ -717,7 +1136,52 @@ class LearnedRegcoil:
                 for kp in kept_pts
             ):
                 kept_pts.append(pts_u)
+                if is_eq and scale_currents_to_eq:
+                    try:
+                        cur, _, _ = _scale_desc_currents_to_eq(eq, cx, cy, cz, cur, nfp=nfp, sym=True)
+                    except Exception:
+                        pass
                 rep["potential_score"] = float(sc_k[idx])
                 rep["sample_idx"] = int(idx)
                 kept.append((rb.build_desc_coilset(cx, cy, cz, cur, nfp=nfp, sym=True), rep))
         return kept
+
+    def init_from_simsopt(
+        self,
+        surface,
+        ncoils: int,
+        reqs: tuple[float, float, float, float] | np.ndarray = (0.35, 0.70, 3.5, 0.01),
+        seed: int = 0,
+        minor_radius: float | None = None,
+        k_samples: int | None = None,
+        steer_steps: int | None = None,
+        w_planar: float | None = None,
+        enforce_topology_guard: bool = True,
+        extra_con_fn: Callable | None = None,
+        bn_target_fn: Callable | None = None,
+        cood_spec: dict[str, np.ndarray] | None = None,
+        con_params: Any = None,
+        quadpoints: int = 64,
+        fix_first_current: bool = False,
+    ) -> tuple[tuple[Any, list[Any], list[Any]], dict[str, Any]]:
+        """Drop-in SIMSOPT initializer: `SurfaceRZFourier -> ((coils, base_curves, base_currents), diagnostics)`."""
+        r_cos, z_sin, nfp, sym = simsopt_surface_to_rz_arrays(surface)
+        a_val = minor_radius
+        if a_val is None and hasattr(surface, "minor_radius"):
+            try:
+                a_val = abs(float(surface.minor_radius()))
+            except Exception:
+                a_val = None
+        (cx, cy, cz, cur), diag = self.init_coils(
+            r_cos, z_sin, np.asarray(reqs, dtype=np.float64),
+            nfp=nfp, ncoils=int(ncoils), seed=int(seed),
+            minor_radius=a_val, sym=sym,
+            k_samples=k_samples, steer_steps=steer_steps, w_planar=w_planar,
+            enforce_topology_guard=enforce_topology_guard,
+            extra_con_fn=extra_con_fn, bn_target_fn=bn_target_fn, cood_spec=cood_spec,
+            con_params=con_params,
+        )
+        sims_bundle = coils_to_simsopt(
+            cx, cy, cz, cur, nfp=nfp, sym=sym, quadpoints=int(quadpoints), fix_first_current=bool(fix_first_current)
+        )
+        return sims_bundle, diag

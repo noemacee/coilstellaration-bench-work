@@ -11,12 +11,12 @@ eval_cache/
 runs/
 artifacts/
 
-# Local / VM environments and nested simulation repos
+# Local / VM environments and build outputs
 .venv/
 venv/
-Genesis/
-mujoco_menagerie/
-mujoco_warp/
+build/
+dist/
+*.egg-info/
 __pycache__/
 *.pyc
 .pytest_cache/

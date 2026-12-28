@@ -268,7 +268,7 @@ class TestCaAglaPrimitives(unittest.TestCase):
         dot_adv = float(jnp.sum(dx_adv * ora_v["g_con"]))
         self.assertLessEqual(dot_adv, 1e-3, f"Structural non-sabotage failed: dot(dx, g_con)={dot_adv}")
 
-        # 4. Arm N-0 analytic-only check + unseen Planarity / Port / Bmax oracles
+        # 4. Arm N-0 analytic-only check + unseen Planarity / Port / Bmax oracles + @physical_constraint con_ctx/con_params
         dx_n0, _ = ca.apply_ca_agla_step(params_n0, h0, fs_A, cs_A, fc_A, dirs_A, sf_fb, s_xyz, sze_fb, ax_c, phi_c, mask_c, 3, 0.2, {**cfg, "analytic_only": True})
         self.assertTrue(bool(jnp.all(jnp.isfinite(dx_n0))))
         for fn in (
@@ -278,6 +278,27 @@ class TestCaAglaPrimitives(unittest.TestCase):
         ):
             ora_e = eng["eval_dual_oracle"](x_std, base_loc, mm_j, ms_j, ax_c, phi_c, mask_c, 3, s_xyz, s_nrm, s_da, bn_t, 0.2, 0.02, cs_on, lam, 1.0, extra_con_fn=fn)
             self.assertTrue(bool(jnp.all(jnp.isfinite(ora_e["g_con"]))))
+
+        from lib.agla_infer import physical_constraint
+
+        @physical_constraint
+        def _phys_r_cap(ctx, cp):
+            # Physical-meter outer radius cap using JAX-traced con_params + bool mask_sym & mask_c!
+            valid = (ctx["mask_sym"][:, None] & ctx["mask_c"][None, :])[:, :, None]
+            r_cyl_m = jnp.sqrt(ctx["pts_all_m"][..., 0] ** 2 + ctx["pts_all_m"][..., 1] ** 2 + 1e-8)
+            r_cyl_m = jnp.where(valid, r_cyl_m, 0.0)
+            c_rad = jnp.max(r_cyl_m) / jnp.maximum(cp["r_max_m"], 1e-3) - 1.0
+            c_many = jnp.broadcast_to(c_rad[None], (24,))
+            w_many = jnp.ones((24,), dtype=c_many.dtype)
+            return c_many, w_many
+
+        cs_phys = dict(cs_on)
+        cs_phys["R0_m"] = jnp.float32(5.5)
+        cs_phys["con_params"] = {"r_max_m": jnp.float32(7.0)}
+        lam_32 = jnp.zeros((32,), jnp.float32)
+        ora_p = eng["eval_dual_oracle"](x_std, base_loc, mm_j, ms_j, ax_c, phi_c, mask_c, 3, s_xyz, s_nrm, s_da, bn_t, 0.2, 0.02, cs_phys, lam_32, 1.0, extra_con_fn=_phys_r_cap)
+        self.assertTrue(bool(jnp.all(jnp.isfinite(ora_p["g_con"]))))
+        self.assertGreater(int(ora_p["co"]["c_vec"].shape[0]), 20)
 
 
 if __name__ == "__main__":

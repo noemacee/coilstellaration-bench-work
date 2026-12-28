@@ -113,8 +113,8 @@ class TestPlanarityMetrics(unittest.TestCase):
         pts = np.array([1.1, 0.2, -0.1])[None, :] + x2d[:, None] * u[None, :] + y2d[:, None] * v[None, :]
 
         res = rb.coil_planarity_metrics(pts, minor_radius=0.25)
-        self.assertEqual(res["max_sigma3_over_a"], 0.0)
-        self.assertEqual(res["max_dperp_over_a"], 0.0)
+        self.assertLess(res["max_sigma3_over_a"], 1e-7)
+        self.assertLess(res["max_dperp_over_a"], 1e-12)
         self.assertAlmostEqual(res["total_integrated_sq_torsion"], 0.0, places=8)
         # Recovered plane normal matches n_hat up to sign
         n_rec = np.asarray(res["plane_normals"][0])

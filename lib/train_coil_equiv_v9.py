@@ -3,11 +3,9 @@ from pathlib import Path
 import numpy as np
 import jax, jax.numpy as jnp
 import optax
-print('Devices:', jax.devices(), flush=True)
 
 import train_step4_v3_nedo as base
 from smooth_eqI_mod import smooth_offset_init
-from train_direct_v4 import physics_loss_v4
 
 # Precompute cross-section evaluation at 5 coil angles + neighbor angles (with stellarator reflection)
 n_th_c = 16
@@ -139,9 +137,12 @@ def main():
     )
     opt_s = opt.init(params)
 
+    import physics_loss as pl
+    import paths as _paths
+
     def loss_fn(pr, brc, bzs, mr, reqs):
         px, py, pz, pi = jax.vmap(lambda rc, zs, q: forward_v9(pr, rc, zs, q))(brc, bzs, reqs)
-        phys_l, aux = physics_loss_v4(brc, bzs, mr, px, py, pz, pi, reqs, n_coil_pts=96, n_th=30, n_ze=30)
+        phys_l, aux = pl.physics_loss(brc, bzs, mr, px, py, pz, pi, reqs, n_coil_pts=96, n_th=30, n_ze=30)
         return phys_l + 6.0 * aux[1], aux
 
     @jax.jit
@@ -153,10 +154,10 @@ def main():
     @jax.jit
     def eval_val(pr):
         px, py, pz, pi = jax.vmap(lambda rc, zs, q: forward_v9(pr, rc, zs, q))(val_brc, val_bzs, val_reqs)
-        return physics_loss_v4(val_brc, val_bzs, val_mr, px, py, pz, pi, val_reqs, n_coil_pts=96, n_th=30, n_ze=30)
+        return pl.physics_loss(val_brc, val_bzs, val_mr, px, py, pz, pi, val_reqs, n_coil_pts=96, n_th=30, n_ze=30)
 
     best_st = -1.0
-    out_ckpt = Path.home() / 'coilstellaration-work/checkpoints/coil_equiv_v9_best.pkl'
+    out_ckpt = _paths.checkpoint('coil_equiv_v9_best.pkl')
     for s in range(1, 20001):
         params, opt_s, l, _ = step(params, opt_s, *sample_batch())
         if s == 1 or s % 1000 == 0:

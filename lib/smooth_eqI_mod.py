@@ -1,7 +1,27 @@
 import numpy as np
 import jax, jax.numpy as jnp
 import train_step4_v3_nedo as base
-from export_pcg_v2 import precompute_halfperiod_surf, R_sym, s_sym
+
+
+def precompute_halfperiod_surf(n_pol, n_tor, n_th, n_ze, nfp=3):
+    N_tor = (n_tor - 1) // 2
+    th = np.linspace(0.0, 2.0 * np.pi, n_th, endpoint=False)
+    ze = np.linspace(0.0, np.pi / nfp, n_ze, endpoint=True)
+    TH, ZE = np.meshgrid(th, ze, indexing="ij")
+    ms = np.arange(n_pol)[:, None]
+    ns_s = np.arange(-N_tor, N_tor + 1)[None, :]
+    ang = ms[None, None, :, :] * TH[:, :, None, None] - ns_s[None, None, :, :] * (nfp * ZE[:, :, None, None])
+    cos_a = np.cos(ang).astype(np.float32)
+    sin_a = np.sin(ang).astype(np.float32)
+    dcos_dth = (-ms[None, None, :, :] * sin_a).reshape(n_th * n_ze, n_pol * n_tor).astype(np.float32)
+    dcos_dze = (ns_s[None, None, :, :] * nfp * sin_a).reshape(n_th * n_ze, n_pol * n_tor).astype(np.float32)
+    dsin_dth = (ms[None, None, :, :] * cos_a).reshape(n_th * n_ze, n_pol * n_tor).astype(np.float32)
+    dsin_dze = (-ns_s[None, None, :, :] * nfp * cos_a).reshape(n_th * n_ze, n_pol * n_tor).astype(np.float32)
+    cos_a = cos_a.reshape(n_th * n_ze, n_pol * n_tor).astype(np.float32)
+    sin_a = sin_a.reshape(n_th * n_ze, n_pol * n_tor).astype(np.float32)
+    cos_ze = np.cos(ZE).reshape(n_th * n_ze).astype(np.float32)
+    sin_ze = np.sin(ZE).reshape(n_th * n_ze).astype(np.float32)
+    return [jnp.asarray(x, jnp.float32) for x in (cos_a, sin_a, dcos_dth, dcos_dze, dsin_dth, dsin_dze, cos_ze, sin_ze)]
 
 n_th_c = 32
 th_c = np.linspace(0, 2 * np.pi, n_th_c, endpoint=False, dtype=np.float32)
