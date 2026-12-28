@@ -43,6 +43,18 @@ from lib.agla_infer import physical_constraint
 DEFAULT_HF_REPO_ID = "noemacee/learned-regcoil-ca-agla"
 
 PRETRAINED_MODELS: dict[str, dict[str, Any]] = {
+    "ca-agla-v4": {
+        "npz": "ca_agla_v4.npz",
+        "pkl": "ca_agla_v4.pkl",
+        "mode": "constraint",
+        "sha256_npz": "da791b2dc3f53f83aa7e3312f8400621530e73a486320794b3c9c3bd9de4f1b7",
+    },
+    "ca_agla_v4": {
+        "npz": "ca_agla_v4.npz",
+        "pkl": "ca_agla_v4.pkl",
+        "mode": "constraint",
+        "sha256_npz": "da791b2dc3f53f83aa7e3312f8400621530e73a486320794b3c9c3bd9de4f1b7",
+    },
     "ca-agla-v3.5": {
         "npz": "ca_agla_v35.npz",
         "pkl": "ca_agla_v35.pkl",
@@ -605,8 +617,12 @@ class LearnedRegcoil:
             self._ca_pred_cache = {}
             self._ckpt_cache = ckpt
             self.cfg = dict(ckpt.get("cfg", {}))
+            self.is_v4 = bool("params_v4" in ckpt and ckpt["params_v4"] is not None)
             self.stage1_type = str(ckpt.get("stage1_type", self.cfg.get("stage1_type", "gen2")))
-            self.self_contained_stage1 = bool("params_gen2" in ckpt and "cfg_g2" in ckpt)
+            self.self_contained_stage1 = bool(
+                ("params_stage1" in ckpt and "cfg_stage1" in ckpt)
+                or ("params_gen2" in ckpt and "cfg_g2" in ckpt)
+            )
             self._get_ca_predictor(self.default_extra_con_fn)
             return
 
@@ -779,28 +795,46 @@ class LearnedRegcoil:
         out_w.block_until_ready()
 
     def _get_ca_predictor(self, extra_con_fn: Callable | None):
-        """Fetch or build a cached CA-AGLA v3.5 / v3.3 predictor keyed by `id(extra_con_fn)`."""
+        """Fetch or build a cached CA-AGLA v4 / v3.5 / v3.3 predictor keyed by `id(extra_con_fn)`."""
         key = 0 if extra_con_fn is None else id(extra_con_fn)
         if key not in self._ca_pred_cache:
             if len(self._ca_pred_cache) >= 8:
                 self._ca_pred_cache.clear()
-            g2_arg = None if getattr(self, "self_contained_stage1", False) else self.gen2_ckpt_path
-            self._ca_pred_cache[key] = ai.make_ca_agla_predictor(
-                self.ckpt_path,
-                g2_arg,
-                arm="ca_agla",
-                m_steps=self.m_steps,
-                k_draw=self.k_draw,
-                k_keep=self.k_select,
-                temp_z0=self.temp_z0,
-                tighten_loose_reqs=(self.tighten_loose_reqs and extra_con_fn is None),
-                extra_con_fn=extra_con_fn,
-                con_rank_weight=self.con_rank_weight,
-                enforce_topology_guard=False,  # LearnedRegcoil applies exact lazy 6-gate guard below
-                ckpt_dict=self._ckpt_cache,
-                n_con_slots=self.n_con_slots,
-                verbose_compile=self.verbose_compile,
-            )
+            if getattr(self, "is_v4", False):
+                from lib import ca_agla_v4 as ca4
+
+                self._ca_pred_cache[key] = ca4.make_ca_agla_v4_predictor(
+                    self.ckpt_path,
+                    m_steps=self.m_steps,
+                    k_draw=self.k_draw,
+                    k_keep=self.k_select,
+                    temp_z0=self.temp_z0,
+                    tighten_loose_reqs=(self.tighten_loose_reqs and extra_con_fn is None),
+                    extra_con_fn=extra_con_fn,
+                    con_rank_weight=self.con_rank_weight,
+                    enforce_topology_guard=False,  # LearnedRegcoil applies exact lazy 6-gate guard below
+                    ckpt_dict=self._ckpt_cache,
+                    n_con_slots=self.n_con_slots,
+                    verbose_compile=self.verbose_compile,
+                )
+            else:
+                g2_arg = None if getattr(self, "self_contained_stage1", False) else self.gen2_ckpt_path
+                self._ca_pred_cache[key] = ai.make_ca_agla_predictor(
+                    self.ckpt_path,
+                    g2_arg,
+                    arm="ca_agla",
+                    m_steps=self.m_steps,
+                    k_draw=self.k_draw,
+                    k_keep=self.k_select,
+                    temp_z0=self.temp_z0,
+                    tighten_loose_reqs=(self.tighten_loose_reqs and extra_con_fn is None),
+                    extra_con_fn=extra_con_fn,
+                    con_rank_weight=self.con_rank_weight,
+                    enforce_topology_guard=False,  # LearnedRegcoil applies exact lazy 6-gate guard below
+                    ckpt_dict=self._ckpt_cache,
+                    n_con_slots=self.n_con_slots,
+                    verbose_compile=self.verbose_compile,
+                )
         return self._ca_pred_cache[key]
 
     def _raw_sample_k(

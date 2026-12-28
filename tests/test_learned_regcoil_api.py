@@ -198,6 +198,7 @@ class TestLearnedRegcoilAPI(unittest.TestCase):
             self.assertIsNone(loaded["cfg"]["nested"][2])
             self.assertEqual(float(np.max(np.abs(loaded["params_ca"]["w"] - payload["params_ca"]["w"]))), 0.0)
             self.assertEqual(ai.detect_checkpoint_mode(loaded), "constraint")
+            self.assertEqual(ai.detect_checkpoint_mode({"params_v4": {"w": np.zeros(1)}}), "constraint")
             self.assertEqual(ai.detect_checkpoint_mode({"params_fb": {}, "params_late": {}}), "agla")
             self.assertEqual(ai.detect_checkpoint_mode({"params_ema": {}}), "steered")
 

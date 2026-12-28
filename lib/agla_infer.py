@@ -41,7 +41,7 @@ def _encode_tree(obj: Any, arrays: dict[str, np.ndarray]) -> Any:
         return str(obj)
     if isinstance(obj, np.generic):
         return obj.item()
-    if isinstance(obj, np.ndarray) or hasattr(obj, "__jax_array__"):
+    if isinstance(obj, np.ndarray) or hasattr(obj, "__array__") or hasattr(obj, "__jax_array__"):
         arr = np.asarray(obj)
         key = f"a_{len(arrays):05d}"
         arrays[key] = arr
@@ -110,7 +110,7 @@ def load_checkpoint(path: str | Path) -> dict[str, Any]:
 
 def detect_checkpoint_mode(ckpt: dict[str, Any]) -> str:
     """Auto-detect the appropriate `LearnedRegcoil` mode from checkpoint keys."""
-    if "params_ca" in ckpt and ckpt["params_ca"] is not None:
+    if ("params_v4" in ckpt and ckpt["params_v4"] is not None) or ("params_ca" in ckpt and ckpt["params_ca"] is not None):
         return "constraint"
     if "params_fb" in ckpt and ("params_early_1pass" in ckpt or "params_late" in ckpt):
         return "agla"
