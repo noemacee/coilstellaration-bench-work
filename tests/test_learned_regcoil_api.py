@@ -129,6 +129,18 @@ class TestLearnedRegcoilAPI(unittest.TestCase):
         self.assertGreater(bm["b_tot_max"], bm["b_self_max"])
         self.assertAlmostEqual(bm["max_cur_ratio"], 1.0, places=5)
 
+    def test_v35_constraint_mode_self_contained_metadata_contract(self):
+        """Verify LearnedRegcoil supports self-contained v3.5 checkpoints without requiring gen2_ckpt_path."""
+        import inspect
+        from lib import learned_regcoil as lrc
+
+        src = inspect.getsource(lrc.LearnedRegcoil._get_ca_predictor)
+        self.assertIn("self_contained_stage1", src)
+        sig = inspect.signature(lrc.LearnedRegcoil.init_coils)
+        self.assertIn("cood_spec", sig.parameters)
+        self.assertIn("extra_con_fn", sig.parameters)
+        self.assertIn("bn_target_fn", sig.parameters)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -58,7 +58,7 @@ def _sample_meta_con_spec_jax(key, reqs_b, x0_b, base_b, mm, ms, axc, phi, msk, 
     import jax.numpy as jnp
 
     B = reqs_b.shape[0]
-    ks = jax.random.split(key, 10)
+    ks = jax.random.split(key, 12)
 
     # Base constraint dropout (30% drop cc or cv independently; keep cp=1 so coils remain outside plasma!)
     if meta_mode == "base_only":
@@ -91,6 +91,22 @@ def _sample_meta_con_spec_jax(key, reqs_b, x0_b, base_b, mm, ms, axc, phi, msk, 
     if meta_mode == "base_only":
         aux_active = jnp.zeros((B,), jnp.float32)
         m_len = m_cryo = m_cur = m_krms = m_fmode = jnp.zeros((B,), jnp.float32)
+    elif meta_mode == "multi_v35":
+        # Strictly ALLOWED_TRAIN_AUX_CONSTRAINTS ONLY (zero test-constraint leakage!):
+        # 70% active with 1-3 simultaneous allowed aux constraints (40% 1-aux, 35% 2-aux, 25% 3-aux)!
+        aux_on = jax.random.uniform(ks[1], (B,)) < 0.70
+        pick1 = jax.random.randint(ks[2], (B,), 0, 5)
+        pick2 = jax.random.randint(ks[3], (B,), 0, 5)
+        pick3 = jax.random.randint(ks[10], (B,), 0, 5)
+        u_multi = jax.random.uniform(ks[4], (B,))
+        two_on = (u_multi >= 0.40).astype(jnp.float32)
+        three_on = (u_multi >= 0.75).astype(jnp.float32)
+        oh1 = jax.nn.one_hot(pick1, 5, dtype=jnp.float32)
+        oh2 = jax.nn.one_hot(pick2, 5, dtype=jnp.float32) * two_on[:, None]
+        oh3 = jax.nn.one_hot(pick3, 5, dtype=jnp.float32) * three_on[:, None]
+        aux_m = jnp.minimum(oh1 + oh2 + oh3, 1.0) * aux_on[:, None].astype(jnp.float32)
+        m_len, m_cryo, m_cur, m_krms, m_fmode = aux_m[:, 0], aux_m[:, 1], aux_m[:, 2], aux_m[:, 3], aux_m[:, 4]
+        aux_active = aux_on.astype(jnp.float32)
     else:
         # Activate 1-2 disjoint aux constraints on 45% of samples!
         aux_on = jax.random.uniform(ks[1], (B,)) < 0.45
@@ -104,24 +120,31 @@ def _sample_meta_con_spec_jax(key, reqs_b, x0_b, base_b, mm, ms, axc, phi, msk, 
         aux_active = aux_on.astype(jnp.float32)
 
     # Calibrated feasible aux targets
-    len_fac = jax.random.uniform(ks[5], (B, 1), minval=0.84, maxval=0.96)
+    len_lo = 0.82 if meta_mode == "multi_v35" else 0.84
+    len_hi = 0.95 if meta_mode == "multi_v35" else 0.96
+    len_fac = jax.random.uniform(ks[5], (B, 1), minval=len_lo, maxval=len_hi)
     aux_len_cap = jnp.maximum(len0 * len_fac, 10.0)
 
-    cryo_fac_r = jax.random.uniform(ks[6], (B,), minval=0.90, maxval=0.98)
-    cryo_fac_z = jax.random.uniform(ks[7], (B,), minval=0.88, maxval=0.97)
+    cryo_fac_r = jax.random.uniform(ks[6], (B,), minval=0.89 if meta_mode == "multi_v35" else 0.90, maxval=0.98)
+    cryo_fac_z = jax.random.uniform(ks[7], (B,), minval=0.86 if meta_mode == "multi_v35" else 0.88, maxval=0.97)
     aux_r_max = jnp.maximum(rmax0 * cryo_fac_r, 0.5)
     aux_z_max = jnp.maximum(zmax0 * cryo_fac_z, 0.2)
 
-    # Prescribed current target near 1.0 with slight smooth coil-to-coil variation, normalized to mean=1
-    cur_pert = jnp.clip(1.0 + 0.18 * jax.random.normal(ks[8], (B, scfm.NC_MAX)), 0.70, 1.35) * msk.astype(jnp.float32)
+    # Prescribed current target near 1.0 with smooth coil-to-coil variation, normalized to mean=1
+    cur_sig = 0.28 if meta_mode == "multi_v35" else 0.18
+    cur_lo = 0.55 if meta_mode == "multi_v35" else 0.70
+    cur_hi = 1.50 if meta_mode == "multi_v35" else 1.35
+    cur_pert = jnp.clip(1.0 + cur_sig * jax.random.normal(ks[8], (B, scfm.NC_MAX)), cur_lo, cur_hi) * msk.astype(jnp.float32)
     cur_mean = jnp.sum(cur_pert, axis=-1, keepdims=True) / jnp.maximum(jnp.sum(msk.astype(jnp.float32), axis=-1, keepdims=True), 1.0)
     aux_cur_tgt = cur_pert / jnp.maximum(cur_mean, 1e-4)
 
-    krms_fac = jax.random.uniform(ks[9], (B,), minval=0.72, maxval=0.92)
+    krms_lo = 0.68 if meta_mode == "multi_v35" else 0.72
+    krms_hi = 0.90 if meta_mode == "multi_v35" else 0.92
+    krms_fac = jax.random.uniform(ks[9], (B,), minval=krms_lo, maxval=krms_hi)
     aux_krms_cap = jnp.maximum(krms0 * krms_fac, 0.6)
 
     # Random smooth Fourier-mode penalty (strictly un-guessable from geometry!)
-    kf1, kf2, kf3 = jax.random.split(ks[9], 3)
+    kf1, kf2, kf3 = jax.random.split(ks[11], 3)
     fm_w = jax.nn.softplus(jax.random.normal(kf1, (B, scfm.NC_MAX, scfm.LATENT_DIM))) * msk[:, :, None].astype(jnp.float32)
     fm_ref = x0_b + 0.35 * jax.random.normal(kf2, (B, scfm.NC_MAX, scfm.LATENT_DIM)) * msk[:, :, None].astype(jnp.float32)
     fm_tau = jax.random.uniform(kf3, (B,), minval=0.18, maxval=0.35)
@@ -162,21 +185,49 @@ def train_ca_agla(args) -> int:
     t0 = time.time()
     print(f"[CA-AGLA TRAIN] steps={args.steps} batch={args.batch_size} lr={args.lr} analytic_only={args.analytic_only} meta_mode={args.meta_mode} bn_prob={args.bn_prob}", flush=True)
 
-    with Path(args.gen2_ckpt).open("rb") as f:
-        g2 = pickle.load(f)
-    cfg_g2 = dict(g2["cfg"])
-    cfg_g2["use_bf16"] = False
-    p_gen2 = jax.tree_util.tree_map(lambda x: jnp.asarray(x, jnp.float32), g2["params_ema"])
-    mode_mean = jnp.asarray(g2["mode_mean"], jnp.float32)
-    mode_std = jnp.asarray(g2["mode_std"], jnp.float32)
+    use_v25_stage1 = bool(getattr(args, "stage1_v25_ckpt", "")) and Path(str(args.stage1_v25_ckpt)).exists()
+    if use_v25_stage1:
+        with Path(args.stage1_v25_ckpt).open("rb") as f:
+            v25 = pickle.load(f)
+        stage1_type = "agla_v25"
+        cfg_g2 = dict(v25["cfg"])
+        cfg_g2["use_bf16"] = False
+        p_gen2 = {
+            "params_early_1pass": jax.tree_util.tree_map(lambda x: jnp.asarray(x, jnp.float32), v25["params_early_1pass"]),
+            "params_late": jax.tree_util.tree_map(lambda x: jnp.asarray(x, jnp.float32), v25["params_late"]),
+        }
+        mode_mean = jnp.asarray(v25["mode_mean"], jnp.float32)
+        mode_std = jnp.asarray(v25["mode_std"], jnp.float32)
+        stage1_ref = str(args.stage1_v25_ckpt)
+        print(f"  [STAGE-1] Upgraded to OOD-trained AGLA-Flow v2.5 shared-encoder prior ({stage1_ref})", flush=True)
+    else:
+        with Path(args.gen2_ckpt).open("rb") as f:
+            g2 = pickle.load(f)
+        stage1_type = "gen2"
+        cfg_g2 = dict(g2["cfg"])
+        cfg_g2["use_bf16"] = False
+        p_gen2 = jax.tree_util.tree_map(lambda x: jnp.asarray(x, jnp.float32), g2["params_ema"])
+        mode_mean = jnp.asarray(g2["mode_mean"], jnp.float32)
+        mode_std = jnp.asarray(g2["mode_std"], jnp.float32)
+        stage1_ref = str(args.gen2_ckpt)
 
     cfg = ca.default_ca_agla_config()
     cfg["analytic_only"] = bool(args.analytic_only)
     cfg["use_bf16"] = bool(args.use_bf16)
     cfg["m_train"] = int(args.m_train)
+    cfg["bptt_window"] = int(getattr(args, "bptt_window", 2))
     cfg["w_sup_fe"] = float(args.w_sup_fe)
     cfg["w_sup_con"] = float(args.w_sup_con)
     cfg["mu_prox"] = float(args.mu_prox)
+    cfg["p_con_v35"] = bool(getattr(args, "p_con_v35", False))
+    cfg["p_con_v35_diag"] = bool(getattr(args, "p_con_v35_diag", False))
+    cfg["exact_l1_con"] = float(getattr(args, "exact_l1_con", 0.0))
+    cfg["n_inner_al"] = int(getattr(args, "n_inner_al", cfg["n_inner_al"]))
+    cfg["rho_init"] = float(getattr(args, "rho_init", cfg["rho_init"]))
+    cfg["rho_max"] = float(getattr(args, "rho_max", cfg["rho_max"]))
+    cfg["lam_max"] = float(getattr(args, "lam_max", cfg["lam_max"]))
+    cfg["cap_con"] = float(getattr(args, "cap_con", cfg["cap_con"]))
+    cfg["stage1_type"] = stage1_type
 
     if args.init_ckpt and Path(args.init_ckpt).exists():
         with Path(args.init_ckpt).open("rb") as f:
@@ -263,8 +314,13 @@ def train_ca_agla(args) -> int:
         base_b = jax.vmap(scfm.make_base_local_from_ctx_jax)(ctx_c)
         z0 = jnp.where(msk[:, :, None], jax.random.normal(k_z, (B, scfm.NC_MAX, scfm.LATENT_DIM)), 0.0)
 
-        # 1. Frozen Stage-1 Unblurred 6-Heun Prior + Strictly Dead-Zoned Bore Projection
-        x_raw0 = jax.lax.stop_gradient(ca.run_stage1_heun_jax(p_gen2, sf, sze, ctx_c, phi, msk, nfp, glob_b, z0, cfg_g2, n_steps=int(cfg["n_heun_stage1"])))
+        # 1. Frozen Stage-1 Prior (OOD-trained AGLA v2.5 3-NFE OR legacy fm_gen2 6-Heun) + Dead-Zoned Pi_bore
+        if stage1_type == "agla_v25":
+            x_raw0 = jax.lax.stop_gradient(
+                ca.run_stage1_agla_v25_jax(p_gen2["params_early_1pass"], p_gen2["params_late"], sf, sze, ctx_c, phi, msk, nfp, glob_b, z0, cfg_g2)
+            )
+        else:
+            x_raw0 = jax.lax.stop_gradient(ca.run_stage1_heun_jax(p_gen2, sf, sze, ctx_c, phi, msk, nfp, glob_b, z0, cfg_g2, n_steps=int(cfg["n_heun_stage1"])))
         x0 = jax.lax.stop_gradient(
             jax.vmap(ca.project_inboard_bore_jax, in_axes=(0, 0, None, None, 0, 0, 0, 0, 0, 0, 0))(
                 x_raw0, base_b, mode_mean, mode_std, ctx_c, axc, msk, nfp, a_b, reqs_b[:, 0], reqs_b[:, 1]
@@ -310,7 +366,7 @@ def train_ca_agla(args) -> int:
             x0_i, b_i, sf_i, sx_i, sn_i, sd_i, sz_i, bn24_i, cg_i, ax_i, ph_i, mk_i, nf_i, a_i, el_i, rfe_i, cs_i,
             lx_i, ln_i, ld_i, bn36_i, is_real_no_aux, m_emb_i,
         ):
-            carry0 = ca.init_ca_carry(x0_i, cfg, n_con_slots=12)
+            carry0 = ca.init_ca_carry(x0_i, cfg, n_con_slots=20)
 
             # Static prefix scan (max_prefix steps, stop_gradient, NO redundant jax.checkpoint!)
             def _pref_body(c_in, i_step):
@@ -411,23 +467,24 @@ def train_ca_agla(args) -> int:
             print(f"  [CA-AGLA] step {step:5d}/{args.steps} ({step/max(time.time()-t_tr,1e-6):.2f} it/s) | L_fe={m[0]:.3f} L_con={m[1]:.3f} | fe={m[2]:.4f}->{m[3]:.4f} raw_pass={m[4]:.3f}", flush=True)
             accs[:] = 0.0; cnt = 0
         if args.save_every > 0 and step % args.save_every == 0 and step < args.steps:
-            _save_ca_ckpt(Path(args.out_ckpt), cfg, cfg_g2, p_ema, p_gen2, mode_mean, mode_std, args.gen2_ckpt, step)
+            _save_ca_ckpt(Path(args.out_ckpt), cfg, cfg_g2, p_ema, p_gen2, mode_mean, mode_std, stage1_ref, step, stage1_type=stage1_type)
         if args.max_wall_s > 0 and (time.time() - t0) >= float(args.max_wall_s):
             print(f"  [WALL CAP] Reached {args.max_wall_s}s at step {step}/{args.steps}; saving checkpoint cleanly.", flush=True)
-            _save_ca_ckpt(Path(args.out_ckpt), cfg, cfg_g2, p_ema, p_gen2, mode_mean, mode_std, args.gen2_ckpt, step)
+            _save_ca_ckpt(Path(args.out_ckpt), cfg, cfg_g2, p_ema, p_gen2, mode_mean, mode_std, stage1_ref, step, stage1_type=stage1_type)
             print(f"[CA-AGLA TRAIN DONE] Saved {args.out_ckpt} in {(time.time()-t0)/60.0:.1f} min", flush=True)
             return 0
 
-    _save_ca_ckpt(Path(args.out_ckpt), cfg, cfg_g2, p_ema, p_gen2, mode_mean, mode_std, args.gen2_ckpt, args.steps)
+    _save_ca_ckpt(Path(args.out_ckpt), cfg, cfg_g2, p_ema, p_gen2, mode_mean, mode_std, stage1_ref, args.steps, stage1_type=stage1_type)
     print(f"[CA-AGLA TRAIN DONE] Saved {args.out_ckpt} in {(time.time()-t0)/60.0:.1f} min", flush=True)
     return 0
 
 
-def _save_ca_ckpt(out_p: Path, cfg, cfg_g2, p_ema, p_gen2, mode_mean, mode_std, gen2_path: str, step: int) -> None:
+def _save_ca_ckpt(out_p: Path, cfg, cfg_g2, p_ema, p_gen2, mode_mean, mode_std, gen2_path: str, step: int, stage1_type: str = "gen2") -> None:
     import jax
     out_p.parent.mkdir(parents=True, exist_ok=True)
     payload = {
-        "stage": "ca_agla_v3",
+        "stage": "ca_agla_v35" if stage1_type == "agla_v25" else "ca_agla_v3",
+        "stage1_type": str(stage1_type),
         "step": int(step),
         "cfg": cfg,
         "cfg_g2": cfg_g2,
@@ -475,6 +532,7 @@ def make_ca_agla_predictor(
     if ckpt_path is not None and ckpt_path.exists():
         with ckpt_path.open("rb") as f:
             ck = pickle.load(f)
+        stage1_type = str(ck.get("stage1_type", ck.get("cfg", {}).get("stage1_type", "gen2")))
         cfg = dict(ck["cfg"])
         cfg["use_bf16"] = False
         cfg_g2 = dict(ck["cfg_g2"])
@@ -487,9 +545,19 @@ def make_ca_agla_predictor(
         with gen2_ckpt_path.open("rb") as f:
             g2 = pickle.load(f)
         cfg = ca.default_ca_agla_config()
-        cfg_g2 = dict(g2["cfg"])
-        cfg_g2["use_bf16"] = False
-        p_gen2 = jax.tree_util.tree_map(lambda x: jnp.asarray(x, jnp.float32), g2["params_ema"])
+        if "params_early_1pass" in g2 and "params_late" in g2:
+            stage1_type = "agla_v25"
+            cfg_g2 = dict(g2["cfg"])
+            cfg_g2["use_bf16"] = False
+            p_gen2 = {
+                "params_early_1pass": jax.tree_util.tree_map(lambda x: jnp.asarray(x, jnp.float32), g2["params_early_1pass"]),
+                "params_late": jax.tree_util.tree_map(lambda x: jnp.asarray(x, jnp.float32), g2["params_late"]),
+            }
+        else:
+            stage1_type = "gen2"
+            cfg_g2 = dict(g2["cfg"])
+            cfg_g2["use_bf16"] = False
+            p_gen2 = jax.tree_util.tree_map(lambda x: jnp.asarray(x, jnp.float32), g2["params_ema"])
         p_ca = None
         mode_mean = jnp.asarray(g2["mode_mean"], jnp.float32)
         mode_std = jnp.asarray(g2["mode_std"], jnp.float32)
@@ -499,7 +567,16 @@ def make_ca_agla_predictor(
     eng32 = ca.make_ca_physics_engine(p_bs=int(cfg["p_bs"]), p_geom=int(cfg["p_geom"]), cfg=cfg, dtype_str="float32")
     step_once = ca.make_ca_agla_step_fn(eng32, cfg, extra_con_fn=extra_con_fn) if p_ca is not None else None
     c1_solver = ca.make_classical_al_lbfgs_solver(p_bs=int(cfg["p_bs"]), p_geom=int(cfg["p_geom"]), n_steps=m_steps, n_inner=n_in_al, history=hist_al, cfg=cfg, extra_con_fn=extra_con_fn) if arm == "arm_c1" else None
-    c2_solver = ca.make_classical_al_cggn_solver(p_bs=int(cfg["p_bs"]), p_geom=int(cfg["p_geom"]), n_steps=m_steps, cg_iters=cg_iters, n_inner=n_in_al, cfg=cfg, extra_con_fn=extra_con_fn) if arm == "arm_c2" else None
+    c2_solver = (
+        ca.make_classical_al_cggn_solver(
+            p_bs=int(cfg["p_bs"]), p_geom=int(cfg["p_geom"]), n_steps=m_steps, cg_iters=cg_iters, n_inner=n_in_al,
+            cfg=cfg, extra_con_fn=extra_con_fn,
+            dtype_str="float32" if arm == "arm_c2_f32" else "float64",
+            con_rank_weight=con_rank_weight,
+        )
+        if arm in ("arm_c2", "arm_c2_f32")
+        else None
+    )
 
     jit_stage1: dict[tuple[int, int], Any] = {}
     jit_refine: dict[tuple[int, int, int, int, int], Any] = {}
@@ -520,7 +597,12 @@ def make_ca_agla_predictor(
             msk_k = jnp.broadcast_to(msk[None], (K,) + msk.shape)
             nfp_k = jnp.full((K,), nfp_i, jnp.int32)
             glob_k = jnp.broadcast_to(glob_c[None], (K,) + glob_c.shape)
-            x_raw = ca.run_stage1_heun_jax(p_gen2, sf_k, sze_k, ctx_k, phi_k, msk_k, nfp_k, glob_k, z0, cfg_g2, n_steps=int(cfg["n_heun_stage1"]))
+            if stage1_type == "agla_v25":
+                x_raw = ca.run_stage1_agla_v25_jax(
+                    p_gen2["params_early_1pass"], p_gen2["params_late"], sf_k, sze_k, ctx_k, phi_k, msk_k, nfp_k, glob_k, z0, cfg_g2,
+                )
+            else:
+                x_raw = ca.run_stage1_heun_jax(p_gen2, sf_k, sze_k, ctx_k, phi_k, msk_k, nfp_k, glob_k, z0, cfg_g2, n_steps=int(cfg["n_heun_stage1"]))
             x0 = jax.vmap(lambda xr: ca.project_inboard_bore_jax(xr, base_1, mode_mean, mode_std, ctx_c, axc, msk, nfp_i, a_n, req_cc, req_cp))(x_raw)
             loc0 = base_1[None] + x0 * mode_std[None, None] + mode_mean[None, None]
             return x0, loc0
@@ -579,7 +661,7 @@ def make_ca_agla_predictor(
                 elif arm == "arm_c1":
                     x_fin = c1_solver(inp_i, base_1, mode_mean, mode_std, axc, phi, msk, nfp_i, sxyz_fb, snrm_fb, sda_fb, bn_fb, a_n, reqs_j[3], cs)
                     carry_out = x_fin
-                elif arm == "arm_c2":
+                elif arm in ("arm_c2", "arm_c2_f32"):
                     x_fin = c2_solver(inp_i, base_1, mode_mean, mode_std, axc, phi, msk, nfp_i, sxyz_fb, snrm_fb, sda_fb, bn_fb, a_n, reqs_j[3], cs)
                     carry_out = x_fin
                 else:
@@ -621,7 +703,7 @@ def make_ca_agla_predictor(
         t0 = time.perf_counter()
         rq = np.asarray(reqs, dtype=np.float64).copy()
         rq_cond = rq.copy()
-        if tighten_loose_reqs:
+        if tighten_loose_reqs and cood_spec is None:
             rq_cond[0] = max(rq_cond[0], 0.25)
             rq_cond[1] = max(rq_cond[1], 0.42)
             rq_cond[2] = min(rq_cond[2], 6.0)
@@ -1715,6 +1797,7 @@ def parse_args():
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", choices=["build_finite_beta_probe", "train", "eval_arm"], required=True)
     ap.add_argument("--gen2-ckpt", default=str(paths.CHECKPOINTS_DIR / "fm_gen2_phys_align.pkl"))
+    ap.add_argument("--stage1-v25-ckpt", default="")
     ap.add_argument("--joint-dataset", default=str(paths.DATA_CACHE_DIR / "joint_cs_quasr_train.npz"))
     ap.add_argument("--sidecar", default=str(paths.DATA_CACHE_DIR / "amp_flow_v3_sidecar.npz"))
     ap.add_argument("--ood-gen2-npz", default=str(paths.DATA_CACHE_DIR / "amp_flow_ood_cert_gen2frame.npz"))
@@ -1739,7 +1822,16 @@ def parse_args():
     ap.add_argument("--w-sup-con", type=float, default=50.0)
     ap.add_argument("--mu-prox", type=float, default=0.015)
     ap.add_argument("--bn-prob", type=float, default=0.50)
-    ap.add_argument("--meta-mode", choices=["full", "base_only"], default="full")
+    ap.add_argument("--meta-mode", choices=["full", "base_only", "multi_v35"], default="full")
+    ap.add_argument("--p-con-v35", action="store_true")
+    ap.add_argument("--p-con-v35-diag", action="store_true")
+    ap.add_argument("--exact-l1-con", type=float, default=0.0)
+    ap.add_argument("--n-inner-al", type=int, default=4)
+    ap.add_argument("--rho-init", type=float, default=8.0)
+    ap.add_argument("--rho-max", type=float, default=64.0)
+    ap.add_argument("--lam-max", type=float, default=40.0)
+    ap.add_argument("--cap-con", type=float, default=60.0)
+    ap.add_argument("--bptt-window", type=int, default=2)
     ap.add_argument("--analytic-only", action="store_true")
     ap.add_argument("--use-bf16", action="store_true")
     ap.add_argument("--seed", type=int, default=42)

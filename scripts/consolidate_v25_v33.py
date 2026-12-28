@@ -933,6 +933,7 @@ def main() -> int:
     ap.add_argument("--finite-beta-npz", default=str(paths.DATA_CACHE_DIR / "finite_beta_probe.pkl"))
     ap.add_argument("--out", default=str(paths.ARTIFACTS_DIR / "eval_runs" / "v33_cleanup_consolidation.json"))
     ap.add_argument("--slice", default="", choices=["", "desc_1000_ab", "ood_tier_a_q0", "ood_tier_a_q1", "ood_tier_a_q2", "ood_tier_a_q3", "strict_constraints", "api_smoke", "render_figures"])
+    ap.add_argument("--prefix", default="v33_cleanup")
     ap.add_argument("--resume", action="store_true")
     args = ap.parse_args()
 
@@ -954,7 +955,7 @@ def main() -> int:
             res = run_render_figures(args, merged)
         else:
             raise ValueError(f"Unknown slice={sk}")
-        sp = out_p.parent / f"v33_cleanup_{sk}.json"
+        sp = out_p.parent / f"{args.prefix}_{sk}.json"
         sp.write_text(json.dumps(res, indent=2), encoding="utf-8")
         print(f"  [SLICE DONE {sk}] -> {sp}", flush=True)
         return 0
