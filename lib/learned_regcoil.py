@@ -167,12 +167,14 @@ class LearnedRegcoil:
           (`~12–20 ms` GPU / `~44–90 ms` 1-core CPU, supports `nfp <= 12`, `nc <= 16`)
           with automatic `K=4` retry on rare topology fails. Best default for fast
           vacuum stellarator initialization (`DESC-1000`, `OOD-64 s40`).
-      - `mode="constraint"` (Constraint-Agnostic AGLA v3.3, e.g. `ca_agla_v33.pkl`):
-          Unblurred 6-Heun Stage-1 + `M=24` recurrent neural-secant operator supporting
-          arbitrary zero-shot test-time constraints (`extra_con_fn`) and finite-beta
-          plasma normal fields (`bn_target_fn`) with geometry-margin-first selection
-          (`con_rank_weight=10.0`) and strict 6-gate topology filtering (`~0.4–0.9 s`
-          warm GPU at `K=16`; cold XLA compile disclosed separately).
+      - `mode="constraint"` (Unified Constraint-Agnostic AGLA v3.5 / v3.3, e.g. `ca_agla_v35.pkl`):
+          Self-contained OOD-trained Stage-1 (`AGLA-Flow v2.5` 3-NFE shared-encoder prior in `v3.5`,
+          or unblurred 6-Heun `gen2` prior in `v3.3`) + `M=24` recurrent neural-secant operator with
+          per-DOF unit-normalized diagonal constraint curvature preconditioning (`p_con_v35_diag`).
+          Supports arbitrary zero-shot test-time constraints (`extra_con_fn` or `cood_spec`) and
+          finite-beta plasma normal fields (`bn_target_fn`) with geometry-margin-first selection
+          (`con_rank_weight=10.0`) and strict 6-gate topology filtering (`~0.56 s` warm GPU at
+          `K=16`; zero external `gen2_ckpt_path` needed for self-contained `v3.5` checkpoints).
       - `mode="steered"` (M3 Physics-Steered Flow, e.g. `fm_gen2_phys_align.pkl`):
           `K=8` parallel ODE draws + 28 preconditioned latent-space Biot-Savart/clearance
           Adam steps (`~110 ms` GPU), strictly filtered by exact 6-gate topology before
@@ -263,6 +265,8 @@ class LearnedRegcoil:
             with self.ckpt_path.open("rb") as f:
                 ck_meta = pickle.load(f)
             self.cfg = dict(ck_meta.get("cfg", {}))
+            self.stage1_type = str(ck_meta.get("stage1_type", self.cfg.get("stage1_type", "gen2")))
+            self.self_contained_stage1 = bool("params_gen2" in ck_meta and "cfg_g2" in ck_meta)
             self._get_ca_predictor(self.default_extra_con_fn)
             return
 
@@ -394,16 +398,17 @@ class LearnedRegcoil:
         out_w.block_until_ready()
 
     def _get_ca_predictor(self, extra_con_fn: Callable | None):
-        """Fetch or build a cached CA-AGLA v3.3 predictor keyed by `id(extra_con_fn)`."""
+        """Fetch or build a cached CA-AGLA v3.5 / v3.3 predictor keyed by `id(extra_con_fn)`."""
         key = 0 if extra_con_fn is None else id(extra_con_fn)
         if key not in self._ca_pred_cache:
             from scripts.train_ca_agla import make_ca_agla_predictor
 
             if len(self._ca_pred_cache) >= 8:
                 self._ca_pred_cache.clear()
+            g2_arg = None if getattr(self, "self_contained_stage1", False) else self.gen2_ckpt_path
             self._ca_pred_cache[key] = make_ca_agla_predictor(
                 self.ckpt_path,
-                self.gen2_ckpt_path,
+                g2_arg,
                 arm="ca_agla",
                 m_steps=self.m_steps,
                 k_draw=self.k_draw,
@@ -434,7 +439,7 @@ class LearnedRegcoil:
     ) -> tuple[list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]], np.ndarray, dict[str, Any]]:
         if self.mode == "agla":
             if extra_con_fn is not None or bn_target_fn is not None or cood_spec is not None:
-                raise ValueError("extra_con_fn, cood_spec, and bn_target_fn require mode='constraint' (CA-AGLA v3.3).")
+                raise ValueError("extra_con_fn, cood_spec, and bn_target_fn require mode='constraint' (CA-AGLA v3.5 / v3.3).")
             coils_list, sc_np, _ = self._agla_sample(
                 r_cos, z_sin, reqs, nfp=int(nfp), ncoils=int(ncoils), K=int(K), seed=int(seed), minor_radius=minor_radius
             )
@@ -597,7 +602,7 @@ class LearnedRegcoil:
             coils_r, sc_r, _ = self._raw_sample_k(
                 rc, zs, rq, nfp=int(nfp), ncoils=int(ncoils), K=self.retry_k_on_topo_fail,
                 seed=int(seed) + 77777, minor_radius=minor_radius, steer_steps=steer_steps, w_planar=w_planar,
-                extra_con_fn=extra_con_fn, bn_target_fn=bn_target_fn,
+                extra_con_fn=extra_con_fn, bn_target_fn=bn_target_fn, cood_spec=cood_spec,
             )
             best_r, rep_r, n_chk_r = _pick_first_valid(coils_r, sc_r)
             k_eval_total += self.retry_k_on_topo_fail

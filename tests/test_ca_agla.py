@@ -207,15 +207,47 @@ class TestCaAglaPrimitives(unittest.TestCase):
         self.assertEqual(float(jnp.max(jnp.abs(dx_A - dx_B))), 0.0)
         self.assertTrue(bool(jnp.all(jnp.isfinite(dx_A)) and jnp.all(jnp.isfinite(h_A))))
 
-        # 2. Check finite W=2 BPTT gradient through make_ca_agla_step_fn + eval_supervision
-        step_fn = ca.make_ca_agla_step_fn(eng, cfg)
+        # v3.5 4-band preconditioned p_con MUST preserve bit-exact 0.0 invariance to reqs[0..2]!
+        cfg_v35 = {**cfg, "p_con_v35": True}
+        fs_A35, cs_A35, fc_A35, dirs_A35 = ca.build_ca_step_features(
+            x_std, ora_a, bn_t, ctx_geom, dx_p, gp_p, p1_qn, mask_c, 3, 0.2, 2.0, 0.015, 1.0, lam, 0, 8, p_con_v35=True
+        )
+        fs_B35, cs_B35, fc_B35, dirs_B35 = ca.build_ca_step_features(
+            x_std, ora_b, bn_t, ctx_geom, dx_p, gp_p, p1_qn, mask_c, 3, 0.2, 2.0, 0.015, 1.0, lam, 0, 8, p_con_v35=True
+        )
+        dx_A35, h_A35 = ca.apply_ca_agla_step(params, h0, fs_A35, cs_A35, fc_A35, dirs_A35, sf_fb, s_xyz, sze_fb, ax_c, phi_c, mask_c, 3, 0.2, cfg_v35)
+        dx_B35, _ = ca.apply_ca_agla_step(params, h0, fs_B35, cs_B35, fc_B35, dirs_B35, sf_fb, s_xyz, sze_fb, ax_c, phi_c, mask_c, 3, 0.2, cfg_v35)
+        self.assertEqual(float(jnp.max(jnp.abs(dx_A35 - dx_B35))), 0.0)
+        self.assertTrue(bool(jnp.all(jnp.isfinite(dx_A35)) and jnp.all(jnp.isfinite(h_A35))))
+
+        # v3.5-R2 per-DOF diagonal constraint preconditioner + Exact-L1 MUST also preserve bit-exact 0.0 invariance!
+        cfg_v35d = {**cfg, "p_con_v35_diag": True, "exact_l1_con": 0.45}
+        eng_l1 = ca.make_ca_physics_engine(p_bs=16, p_geom=24, cfg=cfg_v35d, dtype_str="float32")
+        sup_l1_a = eng_l1["eval_supervision"](x_std, base_loc, mm_j, ms_j, ax_c, phi_c, mask_c, 3, s_xyz, s_nrm, s_da, bn_t, 0.2, 0.015, cs_a)
+        sup_l1_b = eng_l1["eval_supervision"](x_std, base_loc, mm_j, ms_j, ax_c, phi_c, mask_c, 3, s_xyz, s_nrm, s_da, bn_t, 0.2, 0.015, cs_b)
+        self.assertEqual(float(jnp.abs(sup_l1_a["j_con_cap"] - sup_l1_b["j_con_cap"])), 0.0)
+        self.assertEqual(float(jnp.abs(sup_l1_a["j_sup"] - sup_l1_b["j_sup"])), 0.0)
+        vc1 = jnp.ones_like(x_std)
+        fs_Ad, cs_Ad, fc_Ad, dirs_Ad = ca.build_ca_step_features(
+            x_std, ora_a, bn_t, ctx_geom, dx_p, gp_p, p1_qn, mask_c, 3, 0.2, 2.0, 0.015, 1.0, lam, 0, 8, v_con_ema=vc1, p_con_v35_diag=True
+        )
+        fs_Bd, cs_Bd, fc_Bd, dirs_Bd = ca.build_ca_step_features(
+            x_std, ora_b, bn_t, ctx_geom, dx_p, gp_p, p1_qn, mask_c, 3, 0.2, 2.0, 0.015, 1.0, lam, 0, 8, v_con_ema=vc1, p_con_v35_diag=True
+        )
+        dx_Ad, h_Ad = ca.apply_ca_agla_step(params, h0, fs_Ad, cs_Ad, fc_Ad, dirs_Ad, sf_fb, s_xyz, sze_fb, ax_c, phi_c, mask_c, 3, 0.2, cfg_v35d)
+        dx_Bd, _ = ca.apply_ca_agla_step(params, h0, fs_Bd, cs_Bd, fc_Bd, dirs_Bd, sf_fb, s_xyz, sze_fb, ax_c, phi_c, mask_c, 3, 0.2, cfg_v35d)
+        self.assertEqual(float(jnp.max(jnp.abs(dx_Ad - dx_Bd))), 0.0)
+        self.assertTrue(bool(jnp.all(jnp.isfinite(dx_Ad)) and jnp.all(jnp.isfinite(h_Ad))))
+
+        # 2. Check finite W=2 BPTT gradient through make_ca_agla_step_fn + eval_supervision (including Exact-L1 + p_con_v35_diag)
+        step_fn = ca.make_ca_agla_step_fn(eng_l1, cfg_v35d)
         cs_on = ca.make_default_con_spec_jax([0.25, 0.60, 4.0, 0.02], n_coils_pad=nc)
 
         def _loss_w2(p_in):
-            carry = ca.init_ca_carry(x_std, cfg)
+            carry = ca.init_ca_carry(x_std, cfg_v35d)
             carry, _ = step_fn(p_in, carry, 0, 6, base_loc, mm_j, ms_j, sf_fb, s_xyz, s_nrm, s_da, sze_fb, bn_t, ctx_geom, ax_c, phi_c, mask_c, 3, 0.2, 2.0, 0.02, cs_on)
             carry, _ = step_fn(p_in, carry, 1, 6, base_loc, mm_j, ms_j, sf_fb, s_xyz, s_nrm, s_da, sze_fb, bn_t, ctx_geom, ax_c, phi_c, mask_c, 3, 0.2, 2.0, 0.02, cs_on)
-            return eng["eval_supervision"](carry[0], base_loc, mm_j, ms_j, ax_c, phi_c, mask_c, 3, s_xyz, s_nrm, s_da, bn_t, 0.2, 0.02, cs_on)["j_sup"]
+            return eng_l1["eval_supervision"](carry[0], base_loc, mm_j, ms_j, ax_c, phi_c, mask_c, 3, s_xyz, s_nrm, s_da, bn_t, 0.2, 0.02, cs_on)["j_sup"]
 
         l_val, g_p = jax.value_and_grad(_loss_w2)(params)
         self.assertTrue(bool(jnp.isfinite(l_val)))
