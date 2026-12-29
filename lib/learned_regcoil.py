@@ -1,11 +1,14 @@
 """Drop-In Topology-Guarded "Learned REGCOIL" Initializer for DESC & SIMSOPT Workflows.
 
 Production Python interface for Proxima Fusion magnet engineers wrapping:
-  - Unified `CA-AGLA v3.5` (`mode="constraint"`, default via `mode="auto"`):
-    Self-contained OOD-trained Stage-1 (`AGLA-Flow v2.5` 3-NFE prior) + `M=24`
-    Constraint-Agnostic neural-secant operator supporting arbitrary zero-shot
+  - Unified `CA-AGLA v4` (`mode="constraint"`, default via `mode="auto"`):
+    Minimal 3-equation `1.75M`-param Stage-2 neural-secant operator over Stage-1
+    (`ca-agla-v4` distilled 3-NFE prior for fastest/highest `K=1` & `OOD-64 s40`, or
+    `ca-agla-v4-explorer` un-distilled 6-Heun Flow prior for widest multi-basin &
+    doubly-OOD `G-OOD`/`ref-10` exploration), supporting arbitrary zero-shot
     differentiable constraints (`@physical_constraint` + JAX-traced `con_params`)
     and real finite-beta DESC virtual-casing equilibria (`finite_beta="auto"`).
+  - Unified `CA-AGLA v3.5` (`mode="constraint"`, legacy preset `ca-agla-v3.5`).
   - Fast Vacuum `AGLA-Flow v2.5` (`mode="agla"`):
     Ultra-fast vacuum initializer (`~18 ms` GPU / `~44–90 ms` 1-core CPU).
   - Pure / M3-Steered Surface-Cloud Flow (`mode="fast"` / `mode="steered"`).
@@ -54,6 +57,18 @@ PRETRAINED_MODELS: dict[str, dict[str, Any]] = {
         "pkl": "ca_agla_v4.pkl",
         "mode": "constraint",
         "sha256_npz": "da791b2dc3f53f83aa7e3312f8400621530e73a486320794b3c9c3bd9de4f1b7",
+    },
+    "ca-agla-v4-explorer": {
+        "npz": "ca_agla_v4_arm_d_gen2_5k.npz",
+        "pkl": "ca_agla_v4_arm_d_gen2_5k.pkl",
+        "mode": "constraint",
+        "sha256_npz": "26e4c8183de1219aa75b230bf68a98c683e3e87e582296061b6c8aa5073c7c33",
+    },
+    "ca_agla_v4_explorer": {
+        "npz": "ca_agla_v4_arm_d_gen2_5k.npz",
+        "pkl": "ca_agla_v4_arm_d_gen2_5k.pkl",
+        "mode": "constraint",
+        "sha256_npz": "26e4c8183de1219aa75b230bf68a98c683e3e87e582296061b6c8aa5073c7c33",
     },
     "ca-agla-v3.5": {
         "npz": "ca_agla_v35.npz",
@@ -647,7 +662,7 @@ class LearnedRegcoil:
     @classmethod
     def from_pretrained(
         cls,
-        name_or_path: str | Path = "ca-agla-v3.5",
+        name_or_path: str | Path = "ca-agla-v4",
         repo_id: str | None = None,
         revision: str | None = None,
         **kwargs,

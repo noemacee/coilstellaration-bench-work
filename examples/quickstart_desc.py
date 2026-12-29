@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Minimal DESC quickstart for LearnedRegcoil (CA-AGLA v3.5).
+"""Minimal DESC quickstart for LearnedRegcoil (CA-AGLA v4).
 
 Demonstrates:
   1. Loading a safe pickle-free `.npz` checkpoint (`mode="auto"`).
@@ -11,7 +11,7 @@ Tip: set `export JAX_COMPILATION_CACHE_DIR=~/.cache/jax_xla` before running to p
 the one-time (~30 s) XLA compilation across Python sessions.
 
 Usage:
-    python3 examples/quickstart_desc.py --ckpt ../artifacts/checkpoints/ca_agla_v35.npz
+    python3 examples/quickstart_desc.py --ckpt ../artifacts/checkpoints/ca_agla_v4.npz
 """
 
 from __future__ import annotations
@@ -70,11 +70,11 @@ def equatorial_port_keepout(ctx, params):
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="DESC quickstart for LearnedRegcoil (CA-AGLA v3.5)")
-    ap.add_argument("--ckpt", default="ca-agla-v3.5", help="Local .npz/.pkl path or pretrained alias")
+    ap = argparse.ArgumentParser(description="DESC quickstart for LearnedRegcoil (CA-AGLA v4)")
+    ap.add_argument("--ckpt", default="ca-agla-v4", help="Local .npz/.pkl path or pretrained alias")
     ap.add_argument("--eq", default="W7-X", help="DESC example equilibrium name (e.g. W7-X, NCSX, HSX, precise_QA)")
     ap.add_argument("--ncoils", type=int, default=5, help="Number of unique modular coils per half-period")
-    ap.add_argument("--k", type=int, default=8, help="Parallel flow draws (K=1 for ~70 ms, K=16 for max hit rate)")
+    ap.add_argument("--k", type=int, default=8, help="Parallel flow draws (K=1 for ~62 ms, K=16 for max hit rate)")
     args = ap.parse_args()
 
     init = LearnedRegcoil.from_pretrained(args.ckpt, k_select=args.k, verbose_compile=True)

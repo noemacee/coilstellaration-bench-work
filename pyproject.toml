@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "learned-regcoil"
-version = "3.5.0"
-description = "CA-AGLA v3.5 & AGLA-Flow v2.5: Constraint-Agnostic Adjoint-Guided Flow Matching for Learned REGCOIL Stellarator Coil Design (DESC & SIMSOPT) + CoilStellaration-Bench Hybrid ONNX Solvers"
+version = "4.0.0"
+description = "CA-AGLA v4 & AGLA-Flow v2.5: Minimal 3-Equation Constraint-Agnostic Adjoint-Guided Flow Matching for Learned REGCOIL Stellarator Coil Design (DESC & SIMSOPT) + CoilStellaration-Bench Hybrid ONNX Solvers"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
