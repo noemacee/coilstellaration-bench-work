@@ -467,6 +467,18 @@ def make_ca_agla_v4_step_fn(engine: dict[str, Any], cfg: dict[str, Any], extra_c
     return step_once
 
 
+def run_stage1_det_1pass_jax(p_det, sf_enc, sze_enc, ctx_c, phi_c, mask_c, nfp, glob_c, cfg_det):
+    """Single-pass deterministic 3D Surface-Cloud Stage-1 predictor (ZERO Flow Matching, ZERO z0)."""
+    import jax.numpy as jnp
+
+    B = sf_enc.shape[0]
+    sh, cd = scfm.encode_surface(p_det, sf_enc, glob_c, cfg_det)
+    x_zero = jnp.zeros((B, ctx_c.shape[1], scfm.LATENT_DIM), jnp.float32)
+    t_zero = jnp.zeros((B,), jnp.float32)
+    x1 = scfm.predict_velocity(p_det, sh, sze_enc, cd, x_zero, t_zero, ctx_c, phi_c, mask_c, nfp, cfg_det)
+    return x1 * mask_c[:, :, None].astype(jnp.float32)
+
+
 def make_ca_agla_v4_predictor(
     ckpt_path: Path | None,
     m_steps: int = 24,
@@ -480,8 +492,10 @@ def make_ca_agla_v4_predictor(
     ckpt_dict: dict[str, Any] | None = None,
     n_con_slots: int = 32,
     verbose_compile: bool = False,
+    z0_zero: bool = False,
+    x0_jitter_sigma: float = 0.0,
 ):
-    """Side-effect-free JIT predictor for CA-AGLA v4 (supports safe .npz, @physical_constraint, cood_spec)."""
+    """Side-effect-free JIT predictor for CA-AGLA v4 (supports safe .npz, @physical_constraint, cood_spec, & all Stage-1 types)."""
     import jax
     import jax.numpy as jnp
 
@@ -489,12 +503,14 @@ def make_ca_agla_v4_predictor(
     ck = ckpt_dict if ckpt_dict is not None else ai.load_checkpoint(ckpt_path)
     cfg = dict(ck["cfg"])
     cfg["use_bf16"] = False
-    cfg_s1 = dict(ck["cfg_stage1"])
+    stage1_type = str(ck.get("stage1_type", cfg.get("stage1_type", "agla_v25")))
+    cfg_s1 = dict(ck.get("cfg_stage1") or {})
     cfg_s1["use_bf16"] = False
-    p_s1 = jax.tree_util.tree_map(lambda x: jnp.asarray(x, jnp.float32), ck["params_stage1"])
+    p_s1 = jax.tree_util.tree_map(lambda x: jnp.asarray(x, jnp.float32), ck["params_stage1"]) if ck.get("params_stage1") is not None else None
     p_v4 = jax.tree_util.tree_map(lambda x: jnp.asarray(x, jnp.float32), ck["params_v4"])
     mode_mean = jnp.asarray(ck["mode_mean"], jnp.float32)
     mode_std = jnp.asarray(ck["mode_std"], jnp.float32)
+    low_k_mask_j = jnp.asarray(ca._PROX_LOW_MASK_NP, jnp.float32)
 
     slots_use = max(20, int(n_con_slots))
     eng32 = ca.make_ca_physics_engine(p_bs=int(cfg["p_bs"]), p_geom=int(cfg["p_geom"]), cfg=cfg, dtype_str="float32")
@@ -508,7 +524,7 @@ def make_ca_agla_v4_predictor(
             if len(jit_s1) >= 32:
                 jit_s1.clear()
             @jax.jit
-            def _s1(sf_enc, sze_enc, ctx_c, phi, axc, msk, nfp_i, a_n, glob_c, base_1, req_cc, req_cp, z0):
+            def _s1(sf_enc, sze_enc, ctx_c, phi, axc, msk, nfp_i, a_n, glob_c, base_1, req_cc, req_cp, z0, eps_x0, sig_x0):
                 sf_k = jnp.broadcast_to(sf_enc[None], (K,) + sf_enc.shape)
                 sze_k = jnp.broadcast_to(sze_enc[None], (K,) + sze_enc.shape)
                 ctx_k = jnp.broadcast_to(ctx_c[None], (K,) + ctx_c.shape)
@@ -516,10 +532,22 @@ def make_ca_agla_v4_predictor(
                 msk_k = jnp.broadcast_to(msk[None], (K,) + msk.shape)
                 nfp_k = jnp.full((K,), nfp_i, jnp.int32)
                 glob_k = jnp.broadcast_to(glob_c[None], (K,) + glob_c.shape)
-                x_raw = ca.run_stage1_agla_v25_jax(
-                    p_s1["params_early_1pass"], p_s1["params_late"], sf_k, sze_k, ctx_k, phi_k, msk_k, nfp_k, glob_k, z0, cfg_s1
-                )
-                return jax.vmap(lambda xr: ca.project_inboard_bore_jax(xr, base_1, mode_mean, mode_std, ctx_c, axc, msk, nfp_i, a_n, req_cc, req_cp))(x_raw)
+                m_f = msk_k[:, :, None].astype(jnp.float32)
+                if stage1_type == "zero":
+                    # Exact analytic circular offset (loc = base_1 + 0), zero Stage-1 neural weights!
+                    x_raw = jnp.broadcast_to((-mode_mean / jnp.maximum(mode_std, jnp.float32(1e-6)))[None, None, :], (K, nc_pad, scfm.LATENT_DIM)) * m_f
+                elif stage1_type == "det_1pass":
+                    x_raw = run_stage1_det_1pass_jax(p_s1, sf_k, sze_k, ctx_k, phi_k, msk_k, nfp_k, glob_k, cfg_s1)
+                elif stage1_type == "gen2_heun6":
+                    x_raw = ca.run_stage1_heun_jax(p_s1, sf_k, sze_k, ctx_k, phi_k, msk_k, nfp_k, glob_k, z0, cfg_s1, n_steps=int(cfg_s1.get("n_heun_stage1", 6)))
+                else:
+                    x_raw = ca.run_stage1_agla_v25_jax(
+                        p_s1["params_early_1pass"], p_s1["params_late"], sf_k, sze_k, ctx_k, phi_k, msk_k, nfp_k, glob_k, z0, cfg_s1
+                    )
+                x_raw = (x_raw + sig_x0 * eps_x0 * low_k_mask_j[None, None, :]) * m_f
+                x0_proj = jax.vmap(lambda xr: ca.project_inboard_bore_jax(xr, base_1, mode_mean, mode_std, ctx_c, axc, msk, nfp_i, a_n, req_cc, req_cp))(x_raw)
+                loc0_k = base_1[None] + x0_proj * mode_std[None, None] + mode_mean[None, None]
+                return x0_proj, loc0_k
             jit_s1[kc] = _s1
         return jit_s1[kc]
 
@@ -613,14 +641,21 @@ def make_ca_agla_v4_predictor(
             half = (kd + 1) // 2
             zh = rng.normal(0.0, tz, size=(half, nc_pad, scfm.LATENT_DIM)).astype(np.float32)
             z0 = np.concatenate([zh, -zh], axis=0)[:kd]
+            eh = rng.normal(0.0, 1.0, size=(half, nc_pad, scfm.LATENT_DIM)).astype(np.float32)
+            eps_x0 = np.concatenate([eh, -eh], axis=0)[:kd]
         else:
             z0 = rng.normal(0.0, tz, size=(kd, nc_pad, scfm.LATENT_DIM)).astype(np.float32)
+            eps_x0 = rng.normal(0.0, 1.0, size=(kd, nc_pad, scfm.LATENT_DIM)).astype(np.float32)
+        if z0_zero:
+            z0 = np.zeros_like(z0)
         z0[:, ncoils:, :] = 0.0
+        eps_x0[:, ncoils:, :] = 0.0
 
-        x0_k = _get_s1(kd, nc_pad)(
+        x0_k, loc0_k = _get_s1(kd, nc_pad)(
             jnp.asarray(cl["surf_feats"]), jnp.asarray(cl["surf_ze"]), jnp.asarray(ctx_p), jnp.asarray(phi_p),
             jnp.asarray(ax_p), jnp.asarray(msk_p), jnp.int32(nfp), jnp.float32(a_n), jnp.asarray(glob_c),
-            jnp.asarray(base_1), jnp.float32(rq[0]), jnp.float32(rq[1]), jnp.asarray(z0),
+            jnp.asarray(base_1), jnp.float32(rq[0]), jnp.float32(rq[1]),
+            jnp.asarray(z0), jnp.asarray(eps_x0), jnp.float32(x0_jitter_sigma),
         )
         has_cs = cood_spec is not None
         if has_cs:
@@ -640,6 +675,7 @@ def make_ca_agla_v4_predictor(
         loc_k.block_until_ready()
         ms = (time.perf_counter() - t0) * 1000.0
         loc_np = np.asarray(loc_k, dtype=np.float64)
+        loc0_np = np.asarray(loc0_k, dtype=np.float64)
         j_sup_np = np.asarray(j_sup_k, dtype=np.float64)
         j_raw_np = np.asarray(j_raw_k, dtype=np.float64)
         r_fe_np = np.asarray(r_fe_k, dtype=np.float64)
@@ -647,14 +683,15 @@ def make_ca_agla_v4_predictor(
         fe_np = np.asarray(fe_k, dtype=np.float64)
         if kd > int(K):
             sel = ca.select_repulsive_boltzmann_np(loc_np[:, :ncoils, :], j_sup_np, k_keep=int(K), beta_div=beta_div, raw_viols=j_raw_np)
-            loc_np, j_sup_np, j_raw_np, r_fe_np, r_con_np, fe_np = (
-                loc_np[sel], j_sup_np[sel], j_raw_np[sel], r_fe_np[sel], r_con_np[sel], fe_np[sel]
+            loc_np, loc0_np, j_sup_np, j_raw_np, r_fe_np, r_con_np, fe_np = (
+                loc_np[sel], loc0_np[sel], j_sup_np[sel], j_raw_np[sel], r_fe_np[sel], r_con_np[sel], fe_np[sel]
             )
         coils = [scfm.local_to_desc_coils(loc_np[j, :ncoils], ax_c, phi_c, minor_radius_n=a_n, R0=R0, use_current_simplex=False) for j in range(int(K))]
+        coils_x0 = [scfm.local_to_desc_coils(loc0_np[j, :ncoils], ax_c, phi_c, minor_radius_n=a_n, R0=R0, use_current_simplex=False) for j in range(int(K))]
         return coils, {
             "j_sup": j_sup_np, "j_raw": j_raw_np,
             "raw_fe": r_fe_np, "raw_con": r_con_np,
-            "fe_fb": fe_np, "init_ms": ms,
+            "fe_fb": fe_np, "init_ms": ms, "coils_x0": coils_x0,
         }
 
     def predict_best(r_cos, z_sin, reqs, nfp: int, ncoils: int, seed: int = 0, minor_radius: float | None = None, bn_target_fn: Callable | None = None, cood_spec: dict[str, np.ndarray] | None = None, con_params: Any = None):

@@ -473,10 +473,19 @@ def eval_geom_v11_v4(args) -> int:
         tighten_loose_reqs=True,
         con_rank_weight=float(args.con_rank_weight),
         enforce_topology_guard=True,
+        z0_zero=bool(getattr(args, "z0_zero", False)),
+        x0_jitter_sigma=float(getattr(args, "x0_jitter_sigma", 0.0)),
     )
 
     sk = str(args.geom_slice)
-    res: dict[str, Any] = {"slice": sk, "ckpt": str(args.ckpt), "k_eval": int(args.k_eval), "temp_z0": float(args.temp_z0)}
+    res: dict[str, Any] = {
+        "slice": sk,
+        "ckpt": str(args.ckpt),
+        "k_eval": int(args.k_eval),
+        "temp_z0": float(args.temp_z0),
+        "z0_zero": bool(getattr(args, "z0_zero", False)),
+        "x0_jitter_sigma": float(getattr(args, "x0_jitter_sigma", 0.0)),
+    }
     if sk == "id60":
         id_inst = load_id_eval_instances(n_per_stratum=20, unique_boundaries=True)
         res["id60"], _ = eval_suite_tier_a(id_inst, f"{args.label}-ID-TA", pred_fn, rb.make_frozen_jax_lm_optimizer(), checkpoints=(0, 5, 15, 40))

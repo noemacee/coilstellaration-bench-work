@@ -43,6 +43,44 @@ class TestCaAglaV4(unittest.TestCase):
         self.assertEqual(v4.D_V4_STEP, 12)
         self.assertEqual(v4.D_V4_SURF, 3)
 
+    def test_port_homotopy_barrier_detector_distinguishes_opposite_vs_same_side(self) -> None:
+        from scripts.ablate_stage1_flow_v4 import check_port_homotopy_pair_np
+
+        # Port cylinder centered at (2.0, 0.0, 0.0) along +x with radius 0.4 m
+        orig = np.array([2.0, 0.0, 0.0], dtype=np.float64)
+        pdir = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        rad = 0.40
+        th = np.linspace(0.0, 2.0 * np.pi, 64, endpoint=False)
+        # Coil A passes strictly on +y side (y = +0.60), Coil B on -y side (y = -0.60)
+        pts_a = np.stack([2.2 + 0.1 * np.cos(th), np.full_like(th, 0.60), 0.1 * np.sin(th)], axis=-1)[None]
+        pts_b = np.stack([2.2 + 0.1 * np.cos(th), np.full_like(th, -0.60), 0.1 * np.sin(th)], axis=-1)[None]
+        # Shift B's poloidal phase by 17 indices + reverse orientation to test gauge-invariant alignment!
+        pts_b_perm = np.roll(pts_b[:, ::-1, :], 17, axis=1)
+        res_opp = check_port_homotopy_pair_np(pts_a, pts_b_perm, orig, pdir, rad, nfp=1, sym=False)
+        self.assertTrue(res_opp["both_clear"])
+        self.assertTrue(res_opp["barrier_crossed"])
+        self.assertLess(res_opp["d_mid_m"], 0.05)
+
+        # Coil C also on +y side (y = +0.75) -> same homotopy basin, midpoint clears port!
+        pts_c = np.stack([2.2 + 0.1 * np.cos(th), np.full_like(th, 0.75), 0.1 * np.sin(th)], axis=-1)[None]
+        res_same = check_port_homotopy_pair_np(pts_a, pts_c, orig, pdir, rad, nfp=1, sym=False)
+        self.assertTrue(res_same["both_clear"])
+        self.assertFalse(res_same["barrier_crossed"])
+        self.assertGreater(res_same["d_mid_m"], 0.60)
+
+        # Non-tautological alignment test: a coil encircling the port axis at r=0.60 m compared against
+        # a 180-deg phase-shifted + reversed copy. Without exact alignment, midpoint collapses onto (2.2,0,0)
+        # (d_mid=0 -> false barrier_crossed=True); with exact alignment, d_mid == 0.60 -> barrier_crossed=False!
+        pts_enc = np.stack([np.full_like(th, 2.2), 0.60 * np.cos(th), 0.60 * np.sin(th)], axis=-1)[None]
+        pts_enc_perm = np.roll(pts_enc[:, ::-1, :], 32, axis=1)
+        # Confirm unaligned midpoint actually collapses to zero before testing alignment recovery
+        self.assertLess(float(np.min(np.linalg.norm(0.5 * (pts_enc + pts_enc_perm)[0, :, 1:], axis=-1))), 0.05)
+        res_enc = check_port_homotopy_pair_np(pts_enc, pts_enc_perm, orig, pdir, rad, nfp=1, sym=False)
+        self.assertTrue(res_enc["both_clear"])
+        self.assertFalse(res_enc["barrier_crossed"])
+        self.assertGreater(res_enc["d_mid_m"], 0.58)
+        self.assertGreater(res_enc["d_min_seg_m"], 0.58)
+
     @unittest.skipUnless(_has_jax(), "jax not installed in local python")
     def test_v4_zero_leakage_invariance_non_sabotage_and_bptt(self) -> None:
         import jax
