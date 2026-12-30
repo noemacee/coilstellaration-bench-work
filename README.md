@@ -24,11 +24,11 @@ jax.devices()  # initialize CUDA before importing DESC (otherwise DESC masks GPU
 from desc.examples import get as desc_get
 from lib.learned_regcoil import LearnedRegcoil, physical_constraint
 
-# 1. Load safe pickle-free .npz checkpoint with live SHA256 verification (auto-detects mode)
-init = LearnedRegcoil.from_pretrained("ca-agla-v4.5")  # 16-gauge-clean v4.5 (local / pending HF upload)
-# Published Hugging Face Hub presets (auto-download if not cached locally):
-# init = LearnedRegcoil.from_pretrained("ca-agla-v4")           # distilled 3-NFE v4
-# init = LearnedRegcoil.from_pretrained("ca-agla-v4-explorer")  # un-distilled 6-Heun Arm D
+# 1. Load safe pickle-free .npz checkpoint with live SHA256 verification (auto-downloads from HF Hub)
+init = LearnedRegcoil.from_pretrained("ca-agla-v4.5")  # default 16-gauge-clean unified champion
+# Additional published Hugging Face Hub presets:
+# init = LearnedRegcoil.from_pretrained("ca-agla-v4")           # legacy distilled 3-NFE v4
+# init = LearnedRegcoil.from_pretrained("ca-agla-v4-explorer")  # legacy un-distilled 6-Heun Arm D
 
 # 2. Drop-in DESC initialization (auto-scales currents to physical Amperes; auto-detects finite-beta!)
 eq = desc_get("W7-X")
@@ -106,7 +106,7 @@ Release checkpoints are archived as uncompressed, RCE-free `.npz` files (`allow_
 
 | Artifact (`from_pretrained` alias) | Size | Status / Role | SHA256 |
 |---|---:|---|---|
-| `ca_agla_v45_clean.npz` (`ca-agla-v4.5`) | **84.8 MiB** | **`constraint` (16-gauge-clean unified champion; local / pending HF upload)** | `d060f8c3bf13f63f7825064bb6886f16ba42cf974a99abface1ebed0c27d387c` |
+| `ca_agla_v45_clean.npz` (`ca-agla-v4.5`) | **84.8 MiB** | **`constraint` (default published HF 16-gauge-clean unified champion)** | `d060f8c3bf13f63f7825064bb6886f16ba42cf974a99abface1ebed0c27d387c` |
 | `ca_agla_v4.npz` (`ca-agla-v4`) | 144.3 MiB | `constraint` (published HF v4 distilled 3-NFE) | `da791b2dc3f53f83aa7e3312f8400621530e73a486320794b3c9c3bd9de4f1b7` |
 | `ca_agla_v4_arm_d_gen2_5k.npz` (`ca-agla-v4-explorer`) | 84.8 MiB | `constraint` (published HF un-distilled 6-Heun Arm D) | `26e4c8183de1219aa75b230bf68a98c683e3e87e582296061b6c8aa5073c7c33` |
 | `ca_agla_v35.npz` (`ca-agla-v3.5`) | 154.1 MiB | `constraint` (published HF v3.5 checkpoint) | `89caa57387aee4f0f0b9a56e48a5c9f38a985cfc4528406e5eb36748f55180e8` |
@@ -120,8 +120,8 @@ Release checkpoints are archived as uncompressed, RCE-free `.npz` files (`allow_
 - **Stellarator symmetry (`sym=True`):** Currently required (`1 <= nfp <= 12`, `2 <= ncoils <= 16`). Non-stellarator-symmetric (`sym=False`) surfaces raise a clear `ValueError`.
 - **Cold XLA compile:** First call for a new `(K, nc_pad, extra_con_fn)` shape compiles in ~25–35 s; always pass sweep parameters via `con_params` (not Python closures) and set `JAX_COMPILATION_CACHE_DIR`.
 - **Choosing a preset:**
-  - Use **`ca-agla-v4.5`** for 100% 16-gauge-clean unified performance (`84.8 MiB`, `65.2% @ 65 ms` at `K=1` MAP, `66.7%` overall / `73.5%` `G-OOD` / `0.474 a` multi-basin spread at `K=16` MAP, `0.9683` `OOD-64 s40 mean`, `0.7208` `DESC-1000`).
-  - Use **`ca-agla-v4`** / **`ca-agla-v4-explorer`** for currently published HF Hub zero-config downloads until `ca_agla_v45_clean.npz` is uploaded.
+  - Use **`ca-agla-v4.5`** (default) for 100% 16-gauge-clean unified performance (`84.8 MiB`, `65.2% @ 65 ms` at `K=1` MAP, `66.7%` overall / `73.5%` `G-OOD` / `0.474 a` multi-basin spread at `K=16` MAP, `0.9683` `OOD-64 s40 mean`, `0.7208` `DESC-1000`).
+  - Use **`ca-agla-v4`** / **`ca-agla-v4-explorer`** for reproducing the published v4 / Stage-1 ablation baselines.
   - Use **`agla-flow-v2.5`** (`mode="agla"`) for pure vacuum workloads requiring `< 50 ms` 1-core CPU speed.
 
 ---

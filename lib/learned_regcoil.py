@@ -815,7 +815,7 @@ class LearnedRegcoil:
     @classmethod
     def from_pretrained(
         cls,
-        name_or_path: str | Path = "ca-agla-v4",
+        name_or_path: str | Path = "ca-agla-v4.5",
         repo_id: str | None = None,
         revision: str | None = None,
         verify_sha256: bool = True,

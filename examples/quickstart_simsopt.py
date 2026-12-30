@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Minimal SIMSOPT quickstart for LearnedRegcoil (CA-AGLA v4).
+"""Minimal SIMSOPT quickstart for LearnedRegcoil (CA-AGLA v4.5).
 
 Builds an arbitrary `simsopt.geo.SurfaceRZFourier`, initializes modular coils with
 `LearnedRegcoil.init_from_simsopt`, and evaluates native `BiotSavart` + `SquaredFlux`.
 
 Usage:
-    python3 examples/quickstart_simsopt.py --ckpt ../artifacts/checkpoints/ca_agla_v4.npz
+    python3 examples/quickstart_simsopt.py --ckpt ca-agla-v4.5
 """
 
 from __future__ import annotations
@@ -50,8 +50,8 @@ def make_example_qa_surface(nfp: int = 2) -> SurfaceRZFourier:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="SIMSOPT quickstart for LearnedRegcoil (CA-AGLA v4)")
-    ap.add_argument("--ckpt", default="ca-agla-v4", help="Local .npz/.pkl path or pretrained alias")
+    ap = argparse.ArgumentParser(description="SIMSOPT quickstart for LearnedRegcoil (CA-AGLA v4.5)")
+    ap.add_argument("--ckpt", default="ca-agla-v4.5", help="Local .npz/.pkl path or pretrained alias")
     ap.add_argument("--ncoils", type=int, default=4, help="Unique modular coils per half-period")
     ap.add_argument("--k", type=int, default=8, help="Parallel flow draws (K=1..16)")
     args = ap.parse_args()
