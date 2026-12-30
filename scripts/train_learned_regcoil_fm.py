@@ -203,30 +203,35 @@ def main() -> int:
         }
     )
     if args.residual_base and not args.init_ckpt:
-        # Compute exact residual-frame empirical stats over training active coils (with achieved req_cp)!
-        loc_np = np.asarray(d["loc_all"], dtype=np.float32)
-        ctx_np = np.asarray(d["ctx_all"], dtype=np.float32)
-        ach_np = np.asarray(d["ach_reqs"], dtype=np.float32)
-        tr_rows = np.nonzero(~val_np)[0][::4]
-        res_list = []
-        for k in tr_rows:
-            nc_k = int(nc_np[k])
-            ctx_k = ctx_np[k, :nc_k].copy()
-            ctx_k[:, -2] = ctx_k[:, -3] + ach_np[k, 1]
-            base_k = scfm.make_base_local_from_ctx_np(ctx_k)
-            res_list.append(loc_np[k, :nc_k] - base_k)
-        res_cat = np.concatenate(res_list, axis=0).astype(np.float64)
-        mode_mean_np = np.mean(res_cat, axis=0).astype(np.float32)
-        mode_std_np = np.maximum(np.std(res_cat, axis=0), 0.025).astype(np.float32)
+        if "res_mode_mean" in d and "res_mode_std" in d:
+            mode_mean_np = np.asarray(d["res_mode_mean"], dtype=np.float32)
+            mode_std_np = np.maximum(np.asarray(d["res_mode_std"], dtype=np.float32), 0.025)
+        else:
+            # Compute exact residual-frame empirical stats over ALL training active coils (with achieved req_cp)!
+            loc_np = np.asarray(d["loc_all"], dtype=np.float32)
+            ctx_np = np.asarray(d["ctx_all"], dtype=np.float32)
+            ach_np = np.asarray(d["ach_reqs"], dtype=np.float32)
+            tr_rows = np.nonzero(~val_np)[0]
+            res_list = []
+            for k in tr_rows:
+                nc_k = int(nc_np[k])
+                ctx_k = ctx_np[k, :nc_k].copy()
+                ctx_k[:, -2] = ctx_k[:, -3] + ach_np[k, 1]
+                base_k = scfm.make_base_local_from_ctx_np(ctx_k)
+                res_list.append(loc_np[k, :nc_k] - base_k)
+            res_cat = np.concatenate(res_list, axis=0).astype(np.float64)
+            mode_mean_np = np.mean(res_cat, axis=0).astype(np.float32)
+            mode_std_np = np.maximum(np.std(res_cat, axis=0), 0.025).astype(np.float32)
         mode_mean = jnp.asarray(mode_mean_np)
         mode_std = jnp.asarray(mode_std_np)
         print(f"  Residual-base mode_std min/med/max: {mode_std_np.min():.3f}/{np.median(mode_std_np):.3f}/{mode_std_np.max():.3f}", flush=True)
     key = jax.random.PRNGKey(args.seed)
     if args.init_ckpt:
-        with open(args.init_ckpt, "rb") as f:
-            prev = pickle.load(f)
-        cfg = dict(prev["cfg"])
-        raw_p = prev["params_ema_final"] if (args.init_use_final_ema and "params_ema_final" in prev) else prev.get("params_ema", prev["params"])
+        from lib import agla_infer as ai
+        prev = ai.load_checkpoint(args.init_ckpt)
+        cfg = dict(prev.get("cfg", prev.get("cfg_stage1")))
+        cfg["use_bf16"] = bool(args.use_bf16)
+        raw_p = prev["params_ema_final"] if (args.init_use_final_ema and "params_ema_final" in prev) else prev.get("params_ema", prev.get("params_stage1", prev.get("params")))
         params = jax.tree_util.tree_map(lambda x: jnp.asarray(x, jnp.float32), raw_p)
         ema_params = jax.tree_util.tree_map(lambda x: x.copy(), params)
         mode_mean = jnp.asarray(prev["mode_mean"], jnp.float32)
@@ -502,12 +507,14 @@ def main() -> int:
                 tag = " *BEST*"
             print(f"    [VAL step {step}] cs_fm={v_cs:.4f} quasr_fm={v_q:.4f} comb={v_comb:.4f}{tag}", flush=True)
 
-    # Save checkpoint (both final EMA and best-val EMA)
+    # Save checkpoint (both final EMA and best-val EMA; sanitize use_bf16=False for FP32 inference)
     out_p = Path(args.out_ckpt)
     out_p.parent.mkdir(parents=True, exist_ok=True)
     final_ema = jax.tree_util.tree_map(lambda x: np.asarray(x, dtype=np.float32), ema_params)
+    cfg_save = dict(cfg)
+    cfg_save["use_bf16"] = False
     payload = {
-        "cfg": cfg,
+        "cfg": cfg_save,
         "params_ema": best_ema if best_ema is not None else final_ema,
         "params_ema_final": final_ema,
         "mode_mean": mode_mean_np,
@@ -517,9 +524,14 @@ def main() -> int:
         "best_val_comb": float(best_val),
         "elapsed_s": round(time.time() - t0, 1),
     }
-    with out_p.open("wb") as f:
-        pickle.dump(payload, f)
-    print(f"\n[3/3] Saved checkpoint to {out_p} ({out_p.stat().st_size/1e6:.1f} MB) in {payload['elapsed_s']}s", flush=True)
+    if out_p.suffix.lower() == ".npz":
+        from lib import agla_infer as ai
+        info = ai.save_safe_checkpoint(payload, out_p)
+        print(f"\n[3/3] Saved safe .npz checkpoint to {out_p} ({info['size_bytes']/1048576:.2f} MiB, sha256={info['sha256'][:16]}...) in {payload['elapsed_s']}s", flush=True)
+    else:
+        with out_p.open("wb") as f:
+            pickle.dump(payload, f)
+        print(f"\n[3/3] Saved checkpoint to {out_p} ({out_p.stat().st_size/1e6:.1f} MB) in {payload['elapsed_s']}s", flush=True)
     return 0
 
 

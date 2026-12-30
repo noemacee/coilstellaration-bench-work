@@ -494,6 +494,7 @@ def make_ca_agla_v4_predictor(
     verbose_compile: bool = False,
     z0_zero: bool = False,
     x0_jitter_sigma: float = 0.0,
+    include_z0_zero: bool = False,
 ):
     """Side-effect-free JIT predictor for CA-AGLA v4 (supports safe .npz, @physical_constraint, cood_spec, & all Stage-1 types)."""
     import jax
@@ -648,6 +649,9 @@ def make_ca_agla_v4_predictor(
             eps_x0 = rng.normal(0.0, 1.0, size=(kd, nc_pad, scfm.LATENT_DIM)).astype(np.float32)
         if z0_zero:
             z0 = np.zeros_like(z0)
+        elif include_z0_zero and kd >= 1:
+            z0[0] = 0.0
+            eps_x0[0] = 0.0
         z0[:, ncoils:, :] = 0.0
         eps_x0[:, ncoils:, :] = 0.0
 
@@ -692,6 +696,7 @@ def make_ca_agla_v4_predictor(
             "j_sup": j_sup_np, "j_raw": j_raw_np,
             "raw_fe": r_fe_np, "raw_con": r_con_np,
             "fe_fb": fe_np, "init_ms": ms, "coils_x0": coils_x0,
+            "a_phys_m": float(a_n * R0),
         }
 
     def predict_best(r_cos, z_sin, reqs, nfp: int, ncoils: int, seed: int = 0, minor_radius: float | None = None, bn_target_fn: Callable | None = None, cood_spec: dict[str, np.ndarray] | None = None, con_params: Any = None):
@@ -706,7 +711,12 @@ def make_ca_agla_v4_predictor(
         bi = int(np.argmin(rank_score))
         if enforce_topology_guard and len(coils_list) > 1:
             from lib import learned_regcoil as lrc
-            a_phys = float(minor_radius) if (minor_radius is not None and minor_radius > 1e-8) else 0.15
+            if minor_radius is not None and float(minor_radius) > 1e-8:
+                a_phys = float(minor_radius)
+            elif float(info.get("a_phys_m", 0.0)) > 1e-8:
+                a_phys = float(info["a_phys_m"])
+            else:
+                _, a_phys, _ = scfm.compute_minor_radius_from_rz(r_cos, z_sin, int(nfp))
             ax_xyz = rb.extract_interior_axis_xyz(r_cos, z_sin, nfp=int(nfp), sym=True, n_pts_per_fp=32, n_th=96)
             for ci_s in np.argsort(rank_score):
                 cx_i, cy_i, cz_i, cur_i = coils_list[int(ci_s)]

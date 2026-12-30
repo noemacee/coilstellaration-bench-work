@@ -475,6 +475,7 @@ def eval_geom_v11_v4(args) -> int:
         enforce_topology_guard=True,
         z0_zero=bool(getattr(args, "z0_zero", False)),
         x0_jitter_sigma=float(getattr(args, "x0_jitter_sigma", 0.0)),
+        include_z0_zero=bool(getattr(args, "include_z0_zero", False)),
     )
 
     sk = str(args.geom_slice)
@@ -484,6 +485,7 @@ def eval_geom_v11_v4(args) -> int:
         "k_eval": int(args.k_eval),
         "temp_z0": float(args.temp_z0),
         "z0_zero": bool(getattr(args, "z0_zero", False)),
+        "include_z0_zero": bool(getattr(args, "include_z0_zero", False)),
         "x0_jitter_sigma": float(getattr(args, "x0_jitter_sigma", 0.0)),
     }
     if sk == "id60":

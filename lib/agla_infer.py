@@ -363,6 +363,8 @@ def make_ca_agla_predictor(
     ckpt_dict: dict[str, Any] | None = None,
     n_con_slots: int = 32,
     verbose_compile: bool = False,
+    z0_zero: bool = False,
+    include_z0_zero: bool = False,
 ):
     """Build unified predictor for `CA-AGLA v3.5/v3.3`, `arm_n0`, `arm_c1`, `arm_c2`, `arm_c2_f32`.
 
@@ -401,11 +403,21 @@ def make_ca_agla_predictor(
                 "params_early_1pass": jax.tree_util.tree_map(lambda x: jnp.asarray(x, jnp.float32), g2["params_early_1pass"]),
                 "params_late": jax.tree_util.tree_map(lambda x: jnp.asarray(x, jnp.float32), g2["params_late"]),
             }
+        elif "params_stage1" in g2 and "cfg_stage1" in g2:
+            stage1_type = str(g2.get("stage1_type", "gen2_heun6"))
+            cfg_g2 = dict(g2["cfg_stage1"])
+            cfg_g2["use_bf16"] = False
+            p_gen2 = (
+                jax.tree_util.tree_map(lambda x: jnp.asarray(x, jnp.float32), g2["params_stage1"])
+                if g2["params_stage1"] is not None
+                else None
+            )
         else:
             stage1_type = "gen2"
             cfg_g2 = dict(g2["cfg"])
             cfg_g2["use_bf16"] = False
-            p_gen2 = jax.tree_util.tree_map(lambda x: jnp.asarray(x, jnp.float32), g2["params_ema"])
+            raw_p_g2 = g2["params_ema"] if "params_ema" in g2 else g2["params_ema_final"]
+            p_gen2 = jax.tree_util.tree_map(lambda x: jnp.asarray(x, jnp.float32), raw_p_g2)
         p_ca = None
         mode_mean = jnp.asarray(g2["mode_mean"], jnp.float32)
         mode_std = jnp.asarray(g2["mode_std"], jnp.float32)
@@ -416,14 +428,18 @@ def make_ca_agla_predictor(
     eng32 = ca.make_ca_physics_engine(p_bs=int(cfg["p_bs"]), p_geom=int(cfg["p_geom"]), cfg=cfg, dtype_str="float32")
     step_once = ca.make_ca_agla_step_fn(eng32, cfg, extra_con_fn=extra_con_fn) if p_ca is not None else None
     c1_solver = ca.make_classical_al_lbfgs_solver(p_bs=int(cfg["p_bs"]), p_geom=int(cfg["p_geom"]), n_steps=m_steps, n_inner=n_in_al, history=hist_al, cfg=cfg, extra_con_fn=extra_con_fn) if arm == "arm_c1" else None
+    c2_cfg = {**cfg, "rho_max": 200.0, "lam_max": 80.0} if arm in ("arm_c2_f32_unhandicapped", "arm_c2_f32_al200_simplex") else cfg
     c2_solver = (
         ca.make_classical_al_cggn_solver(
             p_bs=int(cfg["p_bs"]), p_geom=int(cfg["p_geom"]), n_steps=m_steps, cg_iters=cg_iters, n_inner=n_in_al,
-            cfg=cfg, extra_con_fn=extra_con_fn,
-            dtype_str="float32" if arm == "arm_c2_f32" else "float64",
+            cfg=c2_cfg, extra_con_fn=extra_con_fn,
+            dtype_str="float32" if arm in ("arm_c2_f32", "arm_c2_f32_unhandicapped", "arm_c2_f32_al200_simplex") else "float64",
             con_rank_weight=con_rank_weight,
+            exact_l1_con=0.50 if arm == "arm_c2_f32_unhandicapped" else 0.0,
+            use_current_simplex=(arm in ("arm_c2_f32_unhandicapped", "arm_c2_f32_al200_simplex")),
+            n_con_slots=slots_use,
         )
-        if arm in ("arm_c2", "arm_c2_f32")
+        if arm in ("arm_c2", "arm_c2_f32", "arm_c2_f32_unhandicapped", "arm_c2_f32_al200_simplex")
         else None
     )
 
@@ -450,8 +466,18 @@ def make_ca_agla_predictor(
                 x_raw = ca.run_stage1_agla_v25_jax(
                     p_gen2["params_early_1pass"], p_gen2["params_late"], sf_k, sze_k, ctx_k, phi_k, msk_k, nfp_k, glob_k, z0, cfg_g2,
                 )
+            elif stage1_type == "zero" or p_gen2 is None:
+                m_f = msk_k[:, :, None].astype(jnp.float32)
+                x_raw = jnp.broadcast_to((-mode_mean / jnp.maximum(mode_std, jnp.float32(1e-6)))[None, None, :], (K, nc_pad, scfm.LATENT_DIM)) * m_f
+            elif stage1_type == "det_1pass":
+                sh_d, cd_d = scfm.encode_surface(p_gen2, sf_k, glob_k, cfg_g2)
+                x_raw = scfm.predict_velocity(
+                    p_gen2, sh_d, sze_k, cd_d, jnp.zeros_like(z0), jnp.zeros((K,), jnp.float32),
+                    ctx_k, phi_k, msk_k, nfp_k, cfg_g2,
+                ) * msk_k[:, :, None].astype(jnp.float32)
             else:
-                x_raw = ca.run_stage1_heun_jax(p_gen2, sf_k, sze_k, ctx_k, phi_k, msk_k, nfp_k, glob_k, z0, cfg_g2, n_steps=int(cfg["n_heun_stage1"]))
+                n_h = int(cfg_g2.get("n_heun_stage1", cfg.get("n_heun_stage1", 6)))
+                x_raw = ca.run_stage1_heun_jax(p_gen2, sf_k, sze_k, ctx_k, phi_k, msk_k, nfp_k, glob_k, z0, cfg_g2, n_steps=n_h)
             x0 = jax.vmap(lambda xr: ca.project_inboard_bore_jax(xr, base_1, mode_mean, mode_std, ctx_c, axc, msk, nfp_i, a_n, req_cc, req_cp))(x_raw)
             loc0 = base_1[None] + x0 * mode_std[None, None] + mode_mean[None, None]
             return x0, loc0
@@ -514,7 +540,7 @@ def make_ca_agla_predictor(
                 elif arm == "arm_c1":
                     x_fin = c1_solver(inp_i, base_1, mode_mean, mode_std, axc, phi, msk, nfp_i, sxyz_fb, snrm_fb, sda_fb, bn_fb, a_n, reqs_j[3], cs)
                     carry_out = x_fin
-                elif arm in ("arm_c2", "arm_c2_f32"):
+                elif arm in ("arm_c2", "arm_c2_f32", "arm_c2_f32_unhandicapped", "arm_c2_f32_al200_simplex"):
                     x_fin = c2_solver(inp_i, base_1, mode_mean, mode_std, axc, phi, msk, nfp_i, sxyz_fb, snrm_fb, sda_fb, bn_fb, a_n, reqs_j[3], cs)
                     carry_out = x_fin
                 else:
@@ -600,6 +626,10 @@ def make_ca_agla_predictor(
             z0 = np.concatenate([z_half, -z_half], axis=0)[:kd]
         else:
             z0 = rng.normal(0.0, float(temp_z0), size=(kd, nc_pad, scfm.LATENT_DIM)).astype(np.float32)
+        if z0_zero:
+            z0 = np.zeros_like(z0)
+        elif include_z0_zero and kd >= 1:
+            z0[0] = 0.0
         z0[:, ncoils:, :] = 0.0
 
         s1_fn = _get_stage1(kd, nc_pad)
@@ -688,6 +718,7 @@ def make_ca_agla_predictor(
             "raw_con": raw_con_np,
             "fe_fb": fe_np,
             "init_ms": ms,
+            "a_phys_m": float(a_n * R0),
         }
 
     def predict_best(
@@ -722,7 +753,12 @@ def make_ca_agla_predictor(
         if enforce_topology_guard and len(coils_list) > 1:
             from lib import learned_regcoil as lrc
 
-            a_phys = float(minor_radius) if (minor_radius is not None and minor_radius > 1e-8) else 0.15
+            if minor_radius is not None and float(minor_radius) > 1e-8:
+                a_phys = float(minor_radius)
+            elif float(info.get("a_phys_m", 0.0)) > 1e-8:
+                a_phys = float(info["a_phys_m"])
+            else:
+                _, a_phys, _ = scfm.compute_minor_radius_from_rz(r_cos, z_sin, int(nfp))
             ax_xyz = rb.extract_interior_axis_xyz(r_cos, z_sin, nfp=int(nfp), sym=True, n_pts_per_fp=32, n_th=96)
             for cand_i in np.argsort(rank_score):
                 cx_i, cy_i, cz_i, cur_i = coils_list[int(cand_i)]

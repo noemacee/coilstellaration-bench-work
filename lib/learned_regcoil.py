@@ -1,13 +1,17 @@
 """Drop-In Topology-Guarded "Learned REGCOIL" Initializer for DESC & SIMSOPT Workflows.
 
 Production Python interface for Proxima Fusion magnet engineers wrapping:
+  - Unified `CA-AGLA v4.5` (`ca-agla-v4.5`, `mode="constraint"`, `84.8 MiB`):
+    100% 16-gauge + 4-symmetry leakage-free un-distilled 6-Heun Flow Stage-1
+    (`20.47M`, Stage 1A + 1B OOD-aligned) + minimal 3-equation `1.75M` GRU Stage-2
+    (`66.7%` `COOD v1.0` `K=16` MAP-anchored / `65.2%` `K=1 z_0=0 @ 65 ms` /
+    `73.5%` doubly-OOD `G-OOD` / `0.721` `DESC-1000` / `0.459` `Holdout-30` `cov@0.50a`).
   - Unified `CA-AGLA v4` (`mode="constraint"`, default via `mode="auto"`):
     Minimal 3-equation `1.75M`-param Stage-2 neural-secant operator over Stage-1
-    (`ca-agla-v4` distilled 3-NFE prior for fastest/highest `K=1` & `OOD-64 s40`, or
-    `ca-agla-v4-explorer` un-distilled 6-Heun Flow prior for widest multi-basin &
-    doubly-OOD `G-OOD`/`ref-10` exploration), supporting arbitrary zero-shot
-    differentiable constraints (`@physical_constraint` + JAX-traced `con_params`)
-    and real finite-beta DESC virtual-casing equilibria (`finite_beta="auto"`).
+    (`ca-agla-v4` distilled 3-NFE prior or `ca-agla-v4-explorer` un-distilled 6-Heun
+    Flow prior), supporting arbitrary zero-shot differentiable constraints
+    (`@physical_constraint` + JAX-traced `con_params`) and real finite-beta DESC
+    virtual-casing equilibria (`finite_beta="auto"`).
   - Unified `CA-AGLA v3.5` (`mode="constraint"`, legacy preset `ca-agla-v3.5`).
   - Fast Vacuum `AGLA-Flow v2.5` (`mode="agla"`):
     Ultra-fast vacuum initializer (`~18 ms` GPU / `~44–90 ms` 1-core CPU).
@@ -29,6 +33,7 @@ Engineering guarantees:
 
 from __future__ import annotations
 
+import hashlib
 import math
 import time
 from pathlib import Path
@@ -46,6 +51,20 @@ from lib.agla_infer import physical_constraint
 DEFAULT_HF_REPO_ID = "noemacee/learned-regcoil-ca-agla"
 
 PRETRAINED_MODELS: dict[str, dict[str, Any]] = {
+    "ca-agla-v4.5": {
+        "npz": "ca_agla_v45_clean.npz",
+        "pkl": "ca_agla_v45_clean.pkl",
+        "mode": "constraint",
+        "include_z0_zero": True,
+        "sha256_npz": "d060f8c3bf13f63f7825064bb6886f16ba42cf974a99abface1ebed0c27d387c",
+    },
+    "ca_agla_v45": {
+        "npz": "ca_agla_v45_clean.npz",
+        "pkl": "ca_agla_v45_clean.pkl",
+        "mode": "constraint",
+        "include_z0_zero": True,
+        "sha256_npz": "d060f8c3bf13f63f7825064bb6886f16ba42cf974a99abface1ebed0c27d387c",
+    },
     "ca-agla-v4": {
         "npz": "ca_agla_v4.npz",
         "pkl": "ca_agla_v4.pkl",
@@ -478,6 +497,100 @@ def _scale_desc_currents_to_eq(
     return cur * scale_I, float(scale_I), bbar_tgt
 
 
+def _verify_file_sha256(path: Path, expected_sha256: str) -> None:
+    """Stream-verify SHA256 digest of a checkpoint file (4 MiB chunks)."""
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(4 * 1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    actual = h.hexdigest().lower()
+    expected = str(expected_sha256).strip().lower()
+    if actual != expected:
+        raise ValueError(
+            f"SHA256 mismatch for {path.name}: expected {expected}, got {actual}. "
+            "File may be corrupted or tampered; pass verify_sha256=False only if intentional."
+        )
+
+
+def _interp_bn_periodic_2d(
+    bn_grid: np.ndarray,
+    th_u: np.ndarray,
+    ze_u: np.ndarray,
+    th_q: np.ndarray,
+    ze_q: np.ndarray,
+    nfp: int,
+    s_da: np.ndarray | None = None,
+) -> np.ndarray:
+    """Smooth 2D periodic interpolation of field-period bn(ze, th) onto (ze_q, th_q), flattened C-order.
+
+    Uses exact 2D periodic trigonometric (Fourier) interpolation when `(ze_u, th_u)` is uniform
+    on `[0, 2*pi/nfp) x [0, 2*pi)` (exact to < 1e-12 on smooth virtual-casing fields), falling
+    back cleanly to 2D periodic bilinear interpolation on non-uniform grids. Enforces exact
+    div(B)=0 area-weighted zero mean on `s_da` when provided.
+    """
+    g = np.asarray(bn_grid, dtype=np.float64)
+    th_u = np.asarray(th_u, dtype=np.float64)
+    ze_u = np.asarray(ze_u, dtype=np.float64)
+    th_q = np.asarray(th_q, dtype=np.float64)
+    ze_q = np.asarray(ze_q, dtype=np.float64)
+    nz_u, nt_u = g.shape
+    if nz_u != len(ze_u) or nt_u != len(th_u):
+        raise ValueError(f"bn_grid shape {g.shape} does not match (len(ze_u)={len(ze_u)}, len(th_u)={len(th_u)})")
+
+    p_ze = 2.0 * math.pi / float(nfp)
+    p_th = 2.0 * math.pi
+    dz_exp = p_ze / float(nz_u)
+    dt_exp = p_th / float(nt_u)
+    unif_ze = (nz_u >= 2) and np.allclose(ze_u - ze_u[0], np.arange(nz_u) * dz_exp, atol=1e-6 * p_ze)
+    unif_th = (nt_u >= 2) and np.allclose(th_u - th_u[0], np.arange(nt_u) * dt_exp, atol=1e-6 * p_th)
+
+    if unif_ze and unif_th:
+        # Exact trigonometric interpolation using fftfreq signed integer modes
+        B_hat = np.fft.fft2(g) / float(nz_u * nt_u)
+        kz = np.fft.fftfreq(nz_u, d=1.0 / float(nz_u))  # signed modes in (-nz_u/2, nz_u/2]
+        kt = np.fft.fftfreq(nt_u, d=1.0 / float(nt_u))
+        # Handle even-N Nyquist cosine symmetrically
+        d_ze_q = (ze_q - ze_u[0]) * float(nfp)
+        d_th_q = th_q - th_u[0]
+        E_z = np.exp(1j * d_ze_q[:, None] * kz[None, :])
+        E_t = np.exp(1j * d_th_q[:, None] * kt[None, :])
+        if nz_u % 2 == 0:
+            E_z[:, nz_u // 2] = np.cos(d_ze_q * (nz_u // 2))
+        if nt_u % 2 == 0:
+            E_t[:, nt_u // 2] = np.cos(d_th_q * (nt_u // 2))
+        vals = np.real((E_z @ B_hat) @ E_t.T)
+    else:
+        # Fallback: 2D periodic bilinear interpolation
+        zq = np.mod(ze_q - ze_u[0], p_ze)
+        tq = np.mod(th_q - th_u[0], p_th)
+        zu_ext = np.concatenate([ze_u - ze_u[0], [p_ze]])
+        tu_ext = np.concatenate([th_u - th_u[0], [p_th]])
+        iz = np.clip(np.searchsorted(zu_ext, zq, side="right") - 1, 0, nz_u - 1)
+        it = np.clip(np.searchsorted(tu_ext, tq, side="right") - 1, 0, nt_u - 1)
+        iz1 = (iz + 1) % nz_u
+        it1 = (it + 1) % nt_u
+        fz = (zq - zu_ext[iz]) / np.maximum(zu_ext[iz + 1] - zu_ext[iz], 1e-12)
+        ft = (tq - tu_ext[it]) / np.maximum(tu_ext[it + 1] - tu_ext[it], 1e-12)
+        v00 = g[iz[:, None], it[None, :]]
+        v01 = g[iz[:, None], it1[None, :]]
+        v10 = g[iz1[:, None], it[None, :]]
+        v11 = g[iz1[:, None], it1[None, :]]
+        vals = (1.0 - fz[:, None]) * ((1.0 - ft[None, :]) * v00 + ft[None, :] * v01) + fz[:, None] * (
+            (1.0 - ft[None, :]) * v10 + ft[None, :] * v11
+        )
+
+    flat = vals.reshape(-1)
+    if s_da is not None:
+        w = np.maximum(np.asarray(s_da, dtype=np.float64).reshape(-1), 1e-12)
+        if w.shape == flat.shape:
+            w = w / np.sum(w)
+            flat = flat - float(np.sum(w * flat))
+    return flat.astype(np.float32)
+
+
 def _build_desc_finite_beta_context(
     eq: Any, r_cos: np.ndarray, z_sin: np.ndarray, nfp: int, ncoils: int, req_cp: float, a_val: float
 ) -> tuple[Callable, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
@@ -513,10 +626,34 @@ def _build_desc_finite_beta_context(
     R0 = max(abs(float(r_cos[0, (r_cos.shape[1] - 1) // 2])), 1e-8)
     xyz_ref_n = xyz_e / R0
 
+    # Reconstruct (n_ze_e, n_th_e) table explicitly from grid_eval.nodes[:, 1:3] (immune to DESC node ordering!)
+    nodes_e = np.asarray(grid_eval.nodes, dtype=np.float64)
+    p_th = 2.0 * math.pi
+    p_ze = 2.0 * math.pi / float(nfp)
+    th_nodes = np.mod(nodes_e[:, 1], p_th)
+    ze_nodes = np.mod(nodes_e[:, 2], p_ze)
+    th_nodes = np.where(np.abs(th_nodes - p_th) < 1e-9, 0.0, th_nodes)
+    ze_nodes = np.where(np.abs(ze_nodes - p_ze) < 1e-9, 0.0, ze_nodes)
+    th_u = np.unique(np.round(th_nodes, 10))
+    ze_u = np.unique(np.round(ze_nodes, 10))
+    can_grid = len(th_u) * len(ze_u) == len(bn_ref)
+    if can_grid:
+        it_map = np.searchsorted(th_u, np.round(th_nodes, 10))
+        iz_map = np.searchsorted(ze_u, np.round(ze_nodes, 10))
+        bn_grid = np.zeros((len(ze_u), len(th_u)), dtype=np.float64)
+        bn_grid[iz_map, it_map] = bn_ref
+    else:
+        bn_grid = None
+
     def _bn_fn(th_fb, ze_fb, s_xyz_n, s_nrm, s_da):
+        if bn_grid is not None and len(th_fb) * len(ze_fb) == len(s_da):
+            return _interp_bn_periodic_2d(bn_grid, th_u, ze_u, th_fb, ze_fb, int(nfp), s_da=s_da)
         d2 = np.sum((s_xyz_n[:, None, :] - xyz_ref_n[None, :, :]) ** 2, axis=-1)
         nn = np.argmin(d2, axis=-1)
-        return bn_ref[nn]
+        out = np.asarray(bn_ref[nn], dtype=np.float64)
+        w = np.maximum(np.asarray(s_da, dtype=np.float64).reshape(-1), 1e-12)
+        w = w / np.sum(w)
+        return (out - float(np.sum(w * out))).astype(np.float32)
 
     return _bn_fn, xyz_e, B_eq_xyz, Bp_xyz, da_e, beta_vol
 
@@ -529,12 +666,11 @@ class LearnedRegcoil:
     """Hardened 3D Surface-Cloud Conditional Flow-Matching "Learned REGCOIL" Initializer.
 
     Operating modes (auto-detected by default via `mode="auto"`):
-      - `mode="constraint"` (Unified `CA-AGLA v3.5`, e.g. `ca_agla_v35.npz`):
-          Self-contained OOD-trained Stage-1 (`AGLA-Flow v2.5` 3-NFE shared-encoder prior) +
-          `M=24` Constraint-Agnostic neural-secant operator (`p_con_v35_diag`). Supports arbitrary
-          zero-shot differentiable constraints via `@physical_constraint` + JAX-traced `con_params`
-          (zero XLA recompile across parameter sweeps) and real finite-beta virtual casing
-          (`finite_beta="auto"`). Warm GPU latency: `~70 ms` (`K=1`) / `~559 ms` (`K=16`).
+      - `mode="constraint"` (Unified `CA-AGLA v4` / `v4.5` / `v3.5`, e.g. `ca_agla_v4.npz`):
+          Self-contained Stage-1 flow prior + `M=24` Constraint-Agnostic neural-secant operator.
+          Supports arbitrary zero-shot differentiable constraints via `@physical_constraint` +
+          JAX-traced `con_params` (zero XLA recompile across sweeps) and real finite-beta virtual
+          casing (`finite_beta="auto"`). Warm GPU latency: `~62 ms` (`K=1`) / `~546 ms` (`K=16`).
       - `mode="agla"` (Fast Vacuum `AGLA-Flow v2.5`, e.g. `agla_flow_v25.npz`):
           Zero-search `K=1` 1-pass early flow + late ODE + `M=1..2` Dual-Adjoint VJP
           (`~18 ms` GPU / `~44–90 ms` 1-core CPU, supports `nfp <= 12`, `nc <= 16`).
@@ -564,6 +700,7 @@ class LearnedRegcoil:
         con_rank_weight: float = 10.0,
         extra_con_fn: Callable | None = None,
         n_con_slots: int = 32,
+        include_z0_zero: bool = False,
         verbose_compile: bool = False,
     ) -> None:
         if mode not in ("auto", "fast", "steered", "agla", "constraint"):
@@ -598,6 +735,7 @@ class LearnedRegcoil:
         self.con_rank_weight = float(con_rank_weight)
         self.default_extra_con_fn = extra_con_fn
         self.n_con_slots = max(20, int(n_con_slots))
+        self.include_z0_zero = bool(include_z0_zero)
         self.verbose_compile = bool(verbose_compile)
         self.gen2_ckpt_path = (
             Path(gen2_ckpt_path)
@@ -641,10 +779,25 @@ class LearnedRegcoil:
             self._get_ca_predictor(self.default_extra_con_fn)
             return
 
-        self.cfg = dict(ckpt["cfg"])
+        if "cfg" in ckpt:
+            self.cfg = dict(ckpt["cfg"])
+        elif "cfg_stage1" in ckpt:
+            s1_t = str(ckpt.get("stage1_type", "gen2_heun6"))
+            if s1_t in ("det_1pass", "zero"):
+                raise ValueError(f"Standalone non-flow Stage-1 checkpoint (stage1_type={s1_t!r}) cannot be loaded in flow mode={resolved_mode!r}.")
+            self.cfg = dict(ckpt["cfg_stage1"])
+        else:
+            raise KeyError("Checkpoint missing both 'cfg' and 'cfg_stage1'.")
         if self.fp32:
             self.cfg["use_bf16"] = False
-        raw_p = ckpt["params_ema_final"] if (use_final_ema and "params_ema_final" in ckpt) else ckpt["params_ema"]
+        if use_final_ema and "params_ema_final" in ckpt:
+            raw_p = ckpt["params_ema_final"]
+        elif "params_ema" in ckpt:
+            raw_p = ckpt["params_ema"]
+        elif "params_stage1" in ckpt and ckpt["params_stage1"] is not None:
+            raw_p = ckpt["params_stage1"]
+        else:
+            raise KeyError("Checkpoint missing 'params_ema' / 'params_stage1'.")
         self._params = jax.tree_util.tree_map(lambda x: jnp.asarray(x, jnp.float32), raw_p)
         self._mode_mean = jnp.asarray(ckpt["mode_mean"], jnp.float32)
         self._mode_std = jnp.asarray(ckpt["mode_std"], jnp.float32)
@@ -665,6 +818,7 @@ class LearnedRegcoil:
         name_or_path: str | Path = "ca-agla-v4",
         repo_id: str | None = None,
         revision: str | None = None,
+        verify_sha256: bool = True,
         **kwargs,
     ) -> "LearnedRegcoil":
         """Load a pretrained `LearnedRegcoil` checkpoint from local disk or Hugging Face Hub.
@@ -673,6 +827,7 @@ class LearnedRegcoil:
           1. Direct filesystem path (`name_or_path` if it exists).
           2. Local artifacts cache (`$HQ_ARTIFACTS_DIR/checkpoints/<name>.npz`, fallback `.pkl`).
           3. Hugging Face Hub download (`huggingface_hub.hf_hub_download`) if installed.
+        Verifies `spec["sha256_npz"]` on `.npz` checkpoints when `verify_sha256=True` and `revision is None`.
         """
         p_direct = Path(name_or_path)
         if p_direct.exists():
@@ -686,9 +841,14 @@ class LearnedRegcoil:
                 f"({sorted(PRETRAINED_MODELS.keys())})."
             )
 
+        if "include_z0_zero" in spec:
+            kwargs.setdefault("include_z0_zero", bool(spec["include_z0_zero"]))
+        expected_sha = str(spec.get("sha256_npz", "")).strip()
         for fname in (spec["npz"], spec["pkl"]):
             local_p = paths.CHECKPOINTS_DIR / fname
             if local_p.exists():
+                if verify_sha256 and revision is None and expected_sha and local_p.suffix.lower() == ".npz":
+                    _verify_file_sha256(local_p, expected_sha)
                 return cls(ckpt_path=local_p, **kwargs)
 
         hf_repo = repo_id or DEFAULT_HF_REPO_ID
@@ -701,7 +861,9 @@ class LearnedRegcoil:
                 f"automatically from {hf_repo}, or pass a local `.npz` path to `LearnedRegcoil(path)`."
             ) from exc
 
-        dl_path = hf_hub_download(repo_id=hf_repo, filename=spec["npz"], revision=revision)
+        dl_path = Path(hf_hub_download(repo_id=hf_repo, filename=spec["npz"], revision=revision))
+        if verify_sha256 and revision is None and expected_sha and dl_path.suffix.lower() == ".npz":
+            _verify_file_sha256(dl_path, expected_sha)
         return cls(ckpt_path=dl_path, **kwargs)
 
     @staticmethod
@@ -830,6 +992,7 @@ class LearnedRegcoil:
                     enforce_topology_guard=False,  # LearnedRegcoil applies exact lazy 6-gate guard below
                     ckpt_dict=self._ckpt_cache,
                     n_con_slots=self.n_con_slots,
+                    include_z0_zero=self.include_z0_zero,
                     verbose_compile=self.verbose_compile,
                 )
             else:
@@ -848,6 +1011,7 @@ class LearnedRegcoil:
                     enforce_topology_guard=False,  # LearnedRegcoil applies exact lazy 6-gate guard below
                     ckpt_dict=self._ckpt_cache,
                     n_con_slots=self.n_con_slots,
+                    include_z0_zero=self.include_z0_zero,
                     verbose_compile=self.verbose_compile,
                 )
         return self._ca_pred_cache[key]
@@ -872,7 +1036,7 @@ class LearnedRegcoil:
         if self.mode == "agla":
             if extra_con_fn is not None or bn_target_fn is not None or cood_spec is not None or con_params is not None:
                 raise ValueError(
-                    "extra_con_fn, con_params, cood_spec, and bn_target_fn require mode='constraint' (CA-AGLA v3.5)."
+                    "extra_con_fn, con_params, cood_spec, and bn_target_fn require mode='constraint' (CA-AGLA v4 / v3.5)."
                 )
             coils_list, sc_np, _ = self._agla_sample(
                 r_cos, z_sin, reqs, nfp=int(nfp), ncoils=int(ncoils), K=int(K), seed=int(seed), minor_radius=minor_radius

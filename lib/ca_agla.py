@@ -2141,11 +2141,16 @@ def make_classical_al_cggn_solver(
     extra_con_fn: Callable | None = None,
     dtype_str: str = "float64",
     con_rank_weight: float = 1.0,
+    exact_l1_con: float = 0.0,
+    use_current_simplex: bool = False,
+    n_con_slots: int = 32,
 ):
     """Arm C2-Fast: Honest PHR-AL Matrix-Free CG-GN with strict-SPD stop_gradient(w_eff) (Nit #6).
 
-    Supports both `float64` (default legacy Arm C2-Fast) and `Precision.HIGHEST` `float32` (`arm_c2_f32`)
-    for hardware-fair equal-compute K=16 comparison in exact `mode_std`-normalized `x_std` coordinates!
+    Supports `float64` (legacy Arm C2-Fast), `Precision.HIGHEST` `float32` (`arm_c2_f32`), and
+    `arm_c2_f32_unhandicapped` (`rho_max=200, lam_max=80, exact_l1_con=0.50` via singularity-free
+    rationalized Charbonnier residual, `use_current_simplex=True` via smooth C^inf tanh-bounded
+    log-current simplex inside `res_fn`, and `n_con_slots=32`).
     """
     import jax
     import jax.numpy as jnp
@@ -2158,8 +2163,12 @@ def make_classical_al_cggn_solver(
     rho_max = jnp.asarray(c.get("rho_max", 20.0), dt)
     lam_max = jnp.asarray(c.get("lam_max", 20.0), dt)
     crw = jnp.asarray(float(con_rank_weight), dt)
+    exact_l1_dt = jnp.asarray(float(exact_l1_con), dt)
+    use_exact_l1 = float(exact_l1_con) > 0.0
+    slots_n = max(20, int(n_con_slots))
     eps_small = jnp.asarray(1e-14 if dt == jnp.float64 else 1e-10, dt)
     eps_tiny = jnp.asarray(1e-16 if dt == jnp.float64 else 1e-12, dt)
+    eps_l1 = jnp.asarray(1e-3, dt)  # matches lib/ca_agla.py:747 Charbonnier smoothing!
 
     def solve(x0, base_loc, mode_mean, mode_std, ax_c, phi_c, mask_c, nfp, s_xyz, s_nrm, s_da, bn_tgt, a_n, req_fe, con_spec):
         x0_d = jnp.asarray(x0, dt)
@@ -2176,6 +2185,33 @@ def make_classical_al_cggn_solver(
         rfe_d = jnp.asarray(req_fe, dt)
         cs_d = jax.tree_util.tree_map(lambda v: jnp.asarray(v, dt), con_spec)
         m_f = mask_c.astype(dt)[:, None]
+        nc_f = jnp.maximum(jnp.sum(mask_c.astype(dt)), jnp.asarray(1.0, dt))
+
+        def _u_to_x_loc(u_in):
+            if not use_current_simplex:
+                x_eff = u_in * m_f
+                return x_eff, base_d + x_eff * ms_d[None, :] + mm_d[None, :]
+            # Smooth C^inf tanh-bounded positive-current log-simplex strictly inside res_fn!
+            # Avoids clip-at-0 gradient zeroing and keeps exp(u_bnd) in [0.135, 7.39], mean(I)=1.0.
+            u_cur = u_in[:, 45]
+            u_mean = jnp.sum(jnp.where(mask_c, u_cur, jnp.asarray(0.0, dt))) / nc_f
+            u_bnd = jnp.asarray(2.0, dt) * jnp.tanh((u_cur - u_mean) / jnp.asarray(2.0, dt))
+            w_c = jnp.where(mask_c, jnp.exp(u_bnd), jnp.asarray(0.0, dt))
+            i_sim = nc_f * w_c / jnp.maximum(jnp.sum(w_c), eps_tiny)
+            x45 = jnp.where(
+                mask_c,
+                ((i_sim - base_d[:, 45]) - mm_d[45]) / jnp.maximum(ms_d[45], jnp.asarray(1e-8, dt)),
+                jnp.asarray(0.0, dt),
+            )
+            x_eff = jnp.concatenate([u_in[:, :45], x45[:, None]], axis=-1) * m_f
+            return x_eff, base_d + x_eff * ms_d[None, :] + mm_d[None, :]
+
+        def _recenter_u(u_in):
+            if not use_current_simplex:
+                return u_in * m_f
+            u_cur = u_in[:, 45]
+            u_mean = jnp.sum(jnp.where(mask_c, u_cur, jnp.asarray(0.0, dt))) / nc_f
+            return u_in.at[:, 45].set(jnp.where(mask_c, u_cur - u_mean, jnp.asarray(0.0, dt))) * m_f
 
         def _iter_key(raw_fe_v, raw_con_v, fe_v):
             j_all = raw_fe_v + raw_con_v
@@ -2183,32 +2219,42 @@ def make_classical_al_cggn_solver(
             return jnp.where(j_all <= jnp.asarray(1e-6, dt), jnp.asarray(-1e6, dt) + fe_v, jnp.asarray(1e3, dt) * j_w + fe_v)
 
         def _gn_step(carry, s_i):
-            x, lam, rho, v_prev, x_best, k_best = carry
-            # Freeze IRLS weight w_eff at current iterate x so J^T J + damp*I is strictly SPD! (Nit #6)
-            loc0 = base_d + x * ms_d[None, :] + mm_d[None, :]
+            u, lam, rho, v_prev, u_best, k_best = carry
+            # Freeze IRLS weight w_eff at current iterate u so J^T J + damp*I is strictly SPD! (Nit #6)
+            _, loc0 = _u_to_x_loc(u)
             C0, cur0, _ = eng["loc_to_C_cur"](loc0, ax_d, phi_d, mask_c, a_d)
             po0 = eng["eval_pde"](C0, cur0, mask_c, nfp, sxyz_d, snrm_d, sda_d, bnt_d, rfe_d)
             sq_w_eff = jax.lax.stop_gradient(jnp.sqrt(jnp.maximum(po0["w_eff_sg"], eps_tiny)))
 
-            def res_fn(x_in):
-                loc = base_d + x_in * ms_d[None, :] + mm_d[None, :]
+            def res_fn(u_in):
+                x_eff, loc = _u_to_x_loc(u_in)
                 C, cur, a = eng["loc_to_C_cur"](loc, ax_d, phi_d, mask_c, a_d)
                 po = eng["eval_pde"](C, cur, mask_c, nfp, sxyz_d, snrm_d, sda_d, bnt_d, rfe_d)
-                co = eng["eval_constraints_and_al"](C, cur, x_in, mask_c, nfp, sxyz_d, a, cs_d, lam, rho, phi_c=phi_d, extra_con_fn=extra_con_fn, surf_da=sda_d)
+                co = eng["eval_constraints_and_al"](C, cur, x_eff, mask_c, nfp, sxyz_d, a, cs_d, lam, rho, phi_c=phi_d, extra_con_fn=extra_con_fn, surf_da=sda_d)
                 r_pde = sq_w_eff * po["r_hat"]
-                n_c = co["c_vec"].shape[0]
-                r_al = jnp.sqrt(co["w_vec"] / jnp.maximum(rho, jnp.asarray(1e-4, dt))) * jnp.maximum(jnp.asarray(0.0, dt), lam[:n_c] + rho * co["c_vec"])
+                n_c = int(co["c_vec"].shape[0])
+                lam_c = lam[:n_c] if n_c <= int(lam.shape[0]) else jnp.pad(lam, (0, n_c - int(lam.shape[0])))
+                w_safe = jax.lax.stop_gradient(jnp.maximum(co["w_vec"], jnp.asarray(0.0, dt)))
+                r_al = jnp.sqrt(w_safe / jnp.maximum(rho, jnp.asarray(1e-4, dt))) * jnp.maximum(jnp.asarray(0.0, dt), lam_c + rho * co["c_vec"])
                 r_int = jnp.asarray([jnp.sqrt(jnp.asarray(2.0, dt) * jnp.maximum(co["j_intrinsic"], jnp.asarray(0.0, dt)) + eps_small)], dt)
-                return jnp.concatenate([r_pde, r_al, r_int], axis=0)
+                parts = [r_pde, r_al, r_int]
+                if use_exact_l1:
+                    # Rationalized Charbonnier Exact-L1 residual: 0.5*r_l1^2 == w*alpha*(sqrt(c_+^2+eps^2)-eps),
+                    # strictly finite derivative at c_+=0+ (ZERO sqrt(0) NaN in jax.jvp/jax.vjp!).
+                    c_pos = jnp.maximum(co["c_vec"], jnp.asarray(0.0, dt))
+                    s_l1 = jnp.sqrt(c_pos * c_pos + eps_l1 * eps_l1)
+                    r_l1 = jnp.sqrt(jnp.asarray(2.0, dt) * w_safe * exact_l1_dt) * (c_pos / jnp.sqrt(s_l1 + eps_l1))
+                    parts.append(r_l1)
+                return jnp.concatenate(parts, axis=0)
 
-            r0, vjp_fn = jax.vjp(res_fn, x)
+            r0, vjp_fn = jax.vjp(res_fn, u)
             f0 = jnp.asarray(0.5, dt) * jnp.sum(r0 * r0)
             b = -vjp_fn(r0)[0] * m_f
             b = jnp.where(jnp.isfinite(b), b, jnp.asarray(0.0, dt))
 
             def matvec(v):
                 vm = v * m_f
-                _, jv = jax.jvp(res_fn, (x,), (vm,))
+                _, jv = jax.jvp(res_fn, (u,), (vm,))
                 return vjp_fn(jv)[0] * m_f + jnp.asarray(damping, dt) * vm
 
             def cg_body(cc, _):
@@ -2222,45 +2268,59 @@ def make_classical_al_cggn_solver(
                 be = jnp.where(rr > eps_tiny, rr_n / (rr + eps_tiny), jnp.asarray(0.0, dt))
                 return (p_n, rc_n, rc_n + be * dc, rr_n), None
 
-            (step_p, _, _, _), _ = jax.lax.scan(cg_body, (jnp.zeros_like(x), b, b, jnp.sum(b * b)), jnp.arange(cg_iters))
+            (step_p, _, _, _), _ = jax.lax.scan(cg_body, (jnp.zeros_like(u), b, b, jnp.sum(b * b)), jnp.arange(cg_iters))
             step_p = jnp.where(jnp.isfinite(step_p), step_p, jnp.asarray(0.0, dt)) * m_f
             pn = jnp.sqrt(jnp.sum(step_p * step_p) + eps_tiny)
             step_p = step_p * jnp.minimum(jnp.asarray(1.0, dt), jnp.asarray(1.5, dt) / pn)
 
             # 3-point acceptance check (1.0, 0.4, 0.15)
             al_grid = jnp.asarray([1.0, 0.4, 0.15], dt)
-            f_cands = jax.vmap(lambda al: jnp.asarray(0.5, dt) * jnp.sum(res_fn((x + al * step_p) * m_f) ** 2))(al_grid)
+            f_cands = jax.vmap(lambda al: jnp.asarray(0.5, dt) * jnp.sum(res_fn((u + al * step_p) * m_f) ** 2))(al_grid)
             bi = jnp.argmin(f_cands)
-            x_n = jnp.where(f_cands[bi] < f0, (x + al_grid[bi] * step_p) * m_f, x)
+            u_n = _recenter_u(jnp.where(f_cands[bi] < f0, (u + al_grid[bi] * step_p) * m_f, u))
 
-            # Evaluate constraints + PDE at x_n for PHR-AL outer update & shared best-iterate tracking
-            loc_n = base_d + x_n * ms_d[None, :] + mm_d[None, :]
+            # Evaluate constraints + PDE at u_n for PHR-AL outer update & shared best-iterate tracking
+            x_n, loc_n = _u_to_x_loc(u_n)
             Cn, curn, an = eng["loc_to_C_cur"](loc_n, ax_d, phi_d, mask_c, a_d)
             po_n = eng["eval_pde"](Cn, curn, mask_c, nfp, sxyz_d, snrm_d, sda_d, bnt_d, rfe_d)
             con_n = eng["eval_constraints_and_al"](Cn, curn, x_n, mask_c, nfp, sxyz_d, an, cs_d, lam, rho, phi_c=phi_d, extra_con_fn=extra_con_fn, surf_da=sda_d)
             k_cand = _iter_key(po_n["raw_fe_viol"], con_n["raw_con_viol"], po_n["fe_max"])
             upd_b = k_cand < k_best
-            xb_n = jnp.where(upd_b, x_n, x_best)
+            ub_n = jnp.where(upd_b, u_n, u_best)
             kb_n = jnp.where(upd_b, k_cand, k_best)
 
             is_outer = ((s_i + 1) % n_inner) == 0
-            nc_v = con_n["c_vec"].shape[0]
-            lam_c = jnp.clip(jnp.maximum(jnp.asarray(0.0, dt), lam[:nc_v] + rho * con_n["c_vec"]), jnp.asarray(0.0, dt), lam_max)
+            nc_v = min(int(con_n["c_vec"].shape[0]), slots_n)
+            lam_c = jnp.clip(jnp.maximum(jnp.asarray(0.0, dt), lam[:nc_v] + rho * con_n["c_vec"][:nc_v]), jnp.asarray(0.0, dt), lam_max)
             lam_n = jnp.where(is_outer, lam.at[:nc_v].set(lam_c), lam)
             cm_n = con_n["c_max"]
             rho_n = jnp.where(is_outer & (cm_n > jnp.asarray(1e-4, dt)) & (cm_n > jnp.asarray(0.75, dt) * v_prev), jnp.minimum(jnp.asarray(2.0, dt) * rho, rho_max), rho)
             v_n = jnp.where(is_outer, cm_n, v_prev)
-            return (x_n, lam_n, rho_n, v_n, xb_n, kb_n), None
+            return (u_n, lam_n, rho_n, v_n, ub_n, kb_n), None
 
-        lam0 = jnp.zeros((20,), dt)
+        # Initialize u0 from x0 (geometric-mean centered log-weights when use_current_simplex=True -> zero step-0 shift!)
+        if use_current_simplex:
+            loc_raw0 = base_d + (x0_d * m_f) * ms_d[None, :] + mm_d[None, :]
+            i0 = jnp.clip(loc_raw0[:, 45], jnp.asarray(0.25, dt), jnp.asarray(3.5, dt))
+            log_i0_raw = jnp.log(jnp.maximum(i0, jnp.asarray(0.15, dt)))
+            log_i0_mean = jnp.sum(jnp.where(mask_c, log_i0_raw, jnp.asarray(0.0, dt))) / nc_f
+            log_i0 = jnp.where(mask_c, log_i0_raw - log_i0_mean, jnp.asarray(0.0, dt))
+            # Invert 2*tanh(z/2) safely (clip inside (-1.84, 1.84))
+            z0_cur = jnp.asarray(2.0, dt) * jnp.arctanh(jnp.clip(log_i0 / jnp.asarray(2.0, dt), jnp.asarray(-0.92, dt), jnp.asarray(0.92, dt)))
+            u0 = _recenter_u(x0_d.at[:, 45].set(jnp.where(mask_c, z0_cur, jnp.asarray(0.0, dt))))
+        else:
+            u0 = x0_d * m_f
+
+        lam0 = jnp.zeros((slots_n,), dt)
         rho0 = jnp.asarray(c.get("rho_init", 8.0), dt)
-        loc_init = base_d + (x0_d * m_f) * ms_d[None, :] + mm_d[None, :]
+        x_init, loc_init = _u_to_x_loc(u0)
         Ci, curi, ai = eng["loc_to_C_cur"](loc_init, ax_d, phi_d, mask_c, a_d)
         poi = eng["eval_pde"](Ci, curi, mask_c, nfp, sxyz_d, snrm_d, sda_d, bnt_d, rfe_d)
-        coni = eng["eval_constraints_and_al"](Ci, curi, x0_d * m_f, mask_c, nfp, sxyz_d, ai, cs_d, lam0, rho0, phi_c=phi_d, extra_con_fn=extra_con_fn, surf_da=sda_d)
+        coni = eng["eval_constraints_and_al"](Ci, curi, x_init, mask_c, nfp, sxyz_d, ai, cs_d, lam0, rho0, phi_c=phi_d, extra_con_fn=extra_con_fn, surf_da=sda_d)
         k0 = _iter_key(poi["raw_fe_viol"], coni["raw_con_viol"], poi["fe_max"])
-        final_c, _ = jax.lax.scan(_gn_step, (x0_d * m_f, lam0, rho0, jnp.asarray(1e6, dt), x0_d * m_f, k0), jnp.arange(n_steps))
-        return (final_c[4] * m_f).astype(jnp.float32)
+        final_c, _ = jax.lax.scan(_gn_step, (u0, lam0, rho0, jnp.asarray(1e6, dt), u0, k0), jnp.arange(n_steps))
+        x_best_fin, _ = _u_to_x_loc(final_c[4])
+        return (x_best_fin * m_f).astype(jnp.float32)
 
     return solve
 

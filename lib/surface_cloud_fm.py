@@ -1351,6 +1351,15 @@ def count_params(params: dict[str, Any]) -> int:
 # =============================================================================
 
 
+def _safe_min_last(arr):
+    """Blackwell sm_120-safe min along last axis (`grad(jnp.min)` yields NaN when N % 512 == 0)."""
+    import jax
+    import jax.numpy as jnp
+
+    idx_m = jax.lax.stop_gradient(jnp.argmin(arr, axis=-1, keepdims=True))
+    return jnp.squeeze(jnp.take_along_axis(arr, idx_m, axis=-1), axis=-1)
+
+
 def make_differentiable_physics_loss_fn(p_bs: int = 32, p_geom: int = 48):
     """Build pure-JAX differentiable physics + intra-coil self-clearance evaluator for variable (nfp, nc).
 
@@ -1462,8 +1471,8 @@ def make_differentiable_physics_loss_fn(p_bs: int = 32, p_geom: int = 48):
         # Pairwise point distances within each coil: (NC, P_g, P_g)
         d_self2 = jnp.sum((p_g[:, :, None, :] - p_g[:, None, :, :]) ** 2, axis=-1)
         d_self = jnp.sqrt(jnp.where(self_far_mask[None, :, :], d_self2, 1e6) + (1e-4 * a) ** 2) / a
-        d_self_min_per_coil = jnp.min(d_self, axis=(1, 2))
-        d_self_min = jnp.min(jnp.where(mask_c, d_self_min_per_coil, 1e3))
+        d_self_min_per_coil = _safe_min_last(d_self.reshape(NC_MAX, -1))
+        d_self_min = _safe_min_last(jnp.where(mask_c, d_self_min_per_coil, 1e3))
 
         # 3. Coil-to-plasma distance against contiguous 3-half-period band + opposite-torus guard (for compact A<5 / nfp<=2!)
         s_band_0 = surf_xyz
@@ -1474,8 +1483,8 @@ def make_differentiable_physics_loss_fn(p_bs: int = 32, p_geom: int = 48):
         s_band_opp = jnp.where(m_sym[opp_idx] > 0.5, surf_xyz @ R_sym[opp_idx].T, s_band_1)
         surf_band = jnp.concatenate([s_band_0, s_band_1, s_band_3, s_band_opp], axis=0)
         d_cp2 = jnp.sum((p_g[:, :, None, :] - surf_band[None, None, :, :]) ** 2, axis=-1)
-        d_cp_pts = jnp.sqrt(jnp.min(d_cp2, axis=-1) + (1e-4 * a) ** 2) / a  # (NC, P_g)
-        cp_min = jnp.min(jnp.where(mask_c[:, None], d_cp_pts, 1e3))
+        d_cp_pts = jnp.sqrt(_safe_min_last(d_cp2) + (1e-4 * a) ** 2) / a  # (NC, P_g)
+        cp_min = _safe_min_last(jnp.where(mask_c[:, None], d_cp_pts, 1e3).reshape(-1))
 
         # Inboard torus-hole guard: R_coil >= R_bore (prevents crossing Z-axis on compact low-A tokamaks!)
         R_pts = jnp.sqrt(p_g[:, :, 0] ** 2 + p_g[:, :, 1] ** 2 + 1e-10)
@@ -1484,7 +1493,7 @@ def make_differentiable_physics_loss_fn(p_bs: int = 32, p_geom: int = 48):
             0.25 * a,
             1.05 * reqs[0] * a / (2.0 * jnp.sin(math.pi / (2.0 * nf_i.astype(jnp.float32) * nc_act)) + 1e-6),
         )
-        r_bore_min = jnp.min(jnp.where(mask_c[:, None], R_pts / a, 1e3))
+        r_bore_min = _safe_min_last(jnp.where(mask_c[:, None], R_pts / a, 1e3).reshape(-1))
 
         # 4. Coil-to-coil distance against ALL active other coils (including symmetry images!) via BLAS-SGEMM
         p_all = jnp.einsum("sij,cpj->scpi", R_sym, p_g)  # (S_MAX, NC, P_g, 3)
@@ -1502,10 +1511,10 @@ def make_differentiable_physics_loss_fn(p_bs: int = 32, p_geom: int = 48):
             d2 = jnp.maximum(q_n2 + p_all_n2[None, :] - 2.0 * (qi @ p_all_pts.T), 0.0)
             ok = act_pt & (slot_of_pt != ci)
             d2_m = jnp.where(ok[None, :], d2, 1e6)
-            return jnp.sqrt(jnp.min(d2_m, axis=-1) + (1e-4 * a) ** 2) / a  # (P_g,)
+            return jnp.sqrt(_safe_min_last(d2_m) + (1e-4 * a) ** 2) / a  # (P_g,)
 
         d_cc_pts = jax.vmap(_min_cc_coil)(idx_u)  # (NC, P_g)
-        cc_min = jnp.min(jnp.where(mask_c[:, None], d_cc_pts, 1e3))
+        cc_min = _safe_min_last(jnp.where(mask_c[:, None], d_cc_pts, 1e3).reshape(-1))
 
         # 5. Smooth physics losses: area-weighted Biot-Savart + C1-smooth cc/cp/cv/self/cusp/bore
         req_cc, req_cp, req_cv, req_fe = reqs[0], reqs[1], reqs[2], reqs[3]
