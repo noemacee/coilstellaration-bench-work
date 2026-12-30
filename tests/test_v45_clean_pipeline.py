@@ -413,7 +413,8 @@ class TestProductionFixesAndConfigs(unittest.TestCase):
                 "d060f8c3bf13f63f7825064bb6886f16ba42cf974a99abface1ebed0c27d387c",
             )
         # Backwards-compatibility: v4-explorer & v4 must NOT auto-enable include_z0_zero!
-        for legacy_alias in ("ca-agla-v4-explorer", "ca-agla-v4", "ca-agla-v3.5"):
+        for legacy_alias in ("ca-agla-v4-explorer", "ca_agla_v4_explorer", "ca-agla-v4", "ca_agla_v4", "ca-agla-v3.5"):
+            self.assertIn(legacy_alias, lrc.PRETRAINED_MODELS)
             self.assertFalse(bool(lrc.PRETRAINED_MODELS[legacy_alias].get("include_z0_zero", False)))
         # Verify K=1 MAP anchoring guard (kd >= 1) in both ca_agla_v4.py and agla_infer.py
         v4_src = (Path(lrc.__file__).parent / "ca_agla_v4.py").read_text(encoding="utf-8")

@@ -1,7 +1,7 @@
 # External `CoilStellaration-Bench` Top-5 Leaderboard ONNX Audit
 
 **Date:** 2026-12-29 | **Branch:** `exp/leaderboard_top_audit` (off `main` @ `116ab9e`) | **Compute:** Zero-GPU 1-core CPU (`OMP_NUM_THREADS=1`, `CUDA_VISIBLE_DEVICES=""`, `eval_oracle.dedicated_cpu_lease(1)` on `proxima` x86_64 AVX-512)  
-**Reproducibility Artifacts (outside Git):** `artifacts/eval_runs/leaderboard_audit/{leaderboard_top5_audit.json, audit_*.json, oracle_*_both_n20.json, downloaded_models_meta.json, *.onnx}` | **Audit Script & Unit Tests:** [audit_leaderboard_onnx.py](file:///Users/nm/hq/depts/proxima/repo/scripts/audit_leaderboard_onnx.py), [test_leaderboard_audit.py](file:///Users/nm/hq/depts/proxima/repo/tests/test_leaderboard_audit.py) (`53/53` local tests pass, `0`-byte diff on immutable `eval/`).
+**Reproducibility Artifacts (outside Git):** `artifacts/eval_runs/leaderboard_audit/{leaderboard_top5_audit.json, audit_*.json, oracle_*_both_n20.json, downloaded_models_meta.json, *.onnx}` | **Audit Script & Unit Tests:** [`audit_leaderboard_onnx.py`](../scripts/audit_leaderboard_onnx.py), [`test_leaderboard_audit.py`](../tests/test_leaderboard_audit.py) (`53/53` local tests pass, `0`-byte diff on immutable `eval/`).
 
 ---
 
